@@ -2,7 +2,7 @@ use crate::cli::FeatureSelection;
 use crate::compiler::Context;
 use crate::resolver::package_spec;
 use cargo_metadata::{DependencyKind, Metadata, Package, PackageId};
-use cargo_platform::{Cfg, Platform};
+use cargo_platform::{Cfg, CfgExpr, Platform};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,23 @@ pub(crate) struct TargetPlatform {
 
 impl TargetPlatform {
     pub(crate) fn matches(&self, platform: Option<&Platform>) -> bool {
-        platform.is_none_or(|platform| platform.matches(&self.name, &self.cfg))
+        match platform {
+            None => true,
+            Some(Platform::Name(name)) => name == &self.name,
+            Some(Platform::Cfg(expression)) => matches_cfg(expression, &self.cfg),
+        }
+    }
+}
+
+fn matches_cfg(expression: &CfgExpr, cfg: &[Cfg]) -> bool {
+    match expression {
+        // cargo-platform 0.1 parses boolean literals as bare cfg names.
+        CfgExpr::Value(Cfg::Name(name)) if name == "true" => true,
+        CfgExpr::Value(Cfg::Name(name)) if name == "false" => false,
+        CfgExpr::Value(value) => cfg.contains(value),
+        CfgExpr::Not(inner) => !matches_cfg(inner, cfg),
+        CfgExpr::Any(items) => items.iter().any(|item| matches_cfg(item, cfg)),
+        CfgExpr::All(items) => items.iter().all(|item| matches_cfg(item, cfg)),
     }
 }
 
@@ -105,9 +121,8 @@ fn probe(
     command
         .current_dir(manifest.parent().expect("manifest has a parent"))
         .args(["rustc", "--offline", "--lib", "--manifest-path"])
-        .arg(probe.path().join("Cargo.toml"))
-        .arg("--target-dir")
-        .arg(directory.join("platform"));
+        .arg(probe.path().join("Cargo.toml"));
+    isolate_artifacts(&mut command, directory.join("platform").as_std_path());
     if let Some(target) = target {
         command.args(["--target", target]);
     }
@@ -124,6 +139,14 @@ fn probe(
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub(crate) fn isolate_artifacts(command: &mut Command, directory: &Path) {
+    // Cargo 1.91 and later can put intermediates outside --target-dir.
+    command
+        .arg("--target-dir")
+        .arg(directory)
+        .env("CARGO_BUILD_BUILD_DIR", directory);
 }
 
 pub(crate) fn cargo_configuration(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {

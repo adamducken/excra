@@ -179,11 +179,23 @@ pub(crate) fn run_wrapper() -> Result<ExitCode, String> {
             .nth(1)
             .is_none_or(|argument| argument.as_encoded_bytes().starts_with(b"-"))
     {
+        let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+        let private = "--document-private-items";
+        if arguments.iter().any(|argument| {
+            argument == private
+                || argument
+                    .to_str()
+                    .and_then(|argument| argument.strip_prefix('@'))
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|contents| contents.lines().any(|line| line == private))
+        }) {
+            return Err(format!("{private} is incompatible with public API lookup"));
+        }
         // Comment HTML must not escape rustdoc's wrappers and forge metadata.
         // Force diagnostics despite crate lint levels or --cap-lints, without
         // replacing any configured rustdoc flags or package selection.
         let status = Command::new(&rustdoc)
-            .args(std::env::args_os().skip(1))
+            .args(arguments)
             .arg("--force-warn=rustdoc::invalid_html_tags")
             .env_remove(HTML_RUSTDOC)
             .env("RUSTDOC", &rustdoc)

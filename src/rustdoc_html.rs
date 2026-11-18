@@ -59,7 +59,7 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot read workspace Cargo.lock: {error}"))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v4").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v5").hash(&mut identity);
     package_spec(package).hash(&mut identity);
     package.manifest_path.hash(&mut identity);
     contents.hash(&mut identity);
@@ -91,7 +91,8 @@ pub(crate) fn generate(
     let mut target_flags = std::env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
-            name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS")
+            name.starts_with("CARGO_TARGET_")
+                && (name.ends_with("_RUSTFLAGS") || name.ends_with("_RUSTDOCFLAGS"))
         })
         .collect::<Vec<_>>();
     target_flags.sort();
@@ -212,9 +213,8 @@ pub(crate) fn generate(
             "--manifest-path",
         ])
         .arg(&generated_manifest);
-    command
-        .args(["--package", &package_spec(documented), "--target-dir"])
-        .arg(generation.join("build"));
+    command.args(["--package", &package_spec(documented)]);
+    cargo_graph::isolate_artifacts(&mut command, generation.join("build").as_std_path());
     if let Some(target) = target {
         command.args(["--target", target]);
     }
@@ -721,6 +721,8 @@ impl SourceContext {
 
     fn matches(&self, expression: &CfgExpr) -> Option<bool> {
         match expression {
+            CfgExpr::Value(Cfg::Name(name)) if name == "true" => Some(true),
+            CfgExpr::Value(Cfg::Name(name)) if name == "false" => Some(false),
             CfgExpr::Value(value) => {
                 let name = match value {
                     Cfg::Name(name) | Cfg::KeyPair(name, _) => name,
@@ -1606,6 +1608,68 @@ fn source_bindings(
     (shadowed, public, complete & !uncertain_imports)
 }
 
+fn omitted_source_glob_may_bind(
+    docs: &Path,
+    context: &SourceContext,
+    module: &Path,
+    items: &[syn::Item],
+    name: &str,
+    namespaces: u8,
+) -> bool {
+    namespaces != 0
+        && items.iter().any(|item| {
+            let syn::Item::Use(item) = item else {
+                return false;
+            };
+            if matches!(item.vis, syn::Visibility::Public(_))
+                && !item.attrs.iter().any(|attr| {
+                    attr.path().is_ident("doc")
+                && attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|args| {
+                        args.iter().any(
+                            |meta| matches!(meta, syn::Meta::Path(path) if path.is_ident("hidden")),
+                        )
+                    })
+                })
+            {
+                return false;
+            }
+            let mut targets = Vec::new();
+            reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
+            targets.into_iter().any(|(glob, mut path)| {
+                if !glob {
+                    return false;
+                }
+                path.pop();
+                let mut visited = HashSet::new();
+                let Some(SourcePath::Local(target)) = resolve_source_path(
+                    docs,
+                    context,
+                    module,
+                    item.leading_colon.is_some(),
+                    path,
+                    1,
+                    &mut visited,
+                ) else {
+                    return true;
+                };
+                source_glob_bindings(
+                    docs,
+                    context,
+                    &target.iter().collect::<PathBuf>(),
+                    module,
+                    name,
+                    namespaces,
+                    &mut visited,
+                )
+                .is_none_or(|bindings| !bindings.is_empty())
+            })
+        })
+}
+
 fn declared_reexport(
     docs: &Path,
     external_crates: &[ExternalCrate],
@@ -2309,8 +2373,8 @@ pub(crate) fn find_page(
 struct ParsedPage {
     html: String,
     links: HashSet<String>,
-    reexports: Vec<(String, String)>,
-    globs: Vec<String>,
+    reexports: Vec<(String, Option<String>)>,
+    globs: Vec<Option<String>>,
     variants: HashSet<String>,
     identity_links: Vec<(String, String)>,
     source_link: Option<String>,
@@ -2318,7 +2382,9 @@ struct ParsedPage {
 
 struct Bindings {
     explicit: Vec<(HtmlItem, u8)>,
-    globs: Vec<String>,
+    unlinked_named: bool,
+    omitted_glob: bool,
+    globs: Vec<Option<String>>,
     shadowed: u8,
     unavailable: u8,
     source_complete: u8,
@@ -2364,8 +2430,8 @@ struct ExportBindings {
     row_id: Option<String>,
     row_href: Option<String>,
     links: HashSet<String>,
-    reexports: Vec<(String, String)>,
-    globs: Vec<String>,
+    reexports: Vec<(String, Option<String>)>,
+    globs: Vec<Option<String>>,
     variants: HashSet<String>,
     identity_links: Vec<(String, String)>,
     source_link: Option<String>,
@@ -2471,15 +2537,13 @@ impl HtmlVisitor for ExportBindings {
     }
 
     fn visit_element_end(&mut self, ctx: &NodeContext<'_>, output: &str) -> VisitResult {
-        if ctx.tag_name == "dt"
-            && self.table_depth.is_some_and(|depth| ctx.depth == depth + 1)
-            && let Some(href) = self.row_href.take()
-        {
+        if ctx.tag_name == "dt" && self.table_depth.is_some_and(|depth| ctx.depth == depth + 1) {
+            let href = self.row_href.take();
             if output.contains("::*;") {
                 self.globs.push(href);
             } else if let Some(id) = self.row_id.take().filter(|id| id.starts_with("reexport.")) {
                 self.reexports.push((id, href));
-            } else {
+            } else if let Some(href) = href {
                 self.links.insert(href);
             }
         }
@@ -2633,6 +2697,8 @@ impl<'a> HtmlLookup<'a> {
         let mut incomplete_namespaces = 0;
         let mut unavailable = None;
         let mut unavailable_namespaces = 0;
+        let mut unlinked_named = false;
+        let mut omitted_glob = false;
         while let Some((item, namespaces, uncertain)) = pending.pop() {
             let item = match self.follow_redirect(&item) {
                 Ok(item) => item,
@@ -2657,11 +2723,13 @@ impl<'a> HtmlLookup<'a> {
             }
             let Bindings {
                 explicit,
+                unlinked_named: missing_link,
+                omitted_glob: omitted_source_glob,
                 globs,
                 mut shadowed,
                 unavailable: omitted_public,
                 source_complete,
-            } = match self.bindings(&item, name, type_only, item != *root) {
+            } = match self.bindings(&item, name, namespaces, item != *root) {
                 Ok(bindings) => bindings,
                 Err(error) if item == *root => return Err(error),
                 Err(error) => {
@@ -2683,7 +2751,9 @@ impl<'a> HtmlLookup<'a> {
             } else {
                 omitted_public
             } & !visible;
-            if missing & namespaces != 0 {
+            unlinked_named |= missing_link;
+            omitted_glob |= omitted_source_glob;
+            if !missing_link && missing & namespaces != 0 {
                 return Err(format!(
                     "binding '{name}' has no available rustdoc HTML page; cannot establish a glob match"
                 ));
@@ -2701,11 +2771,21 @@ impl<'a> HtmlLookup<'a> {
                 continue;
             }
             for href in globs {
-                match local_link(
-                    self.docs,
-                    item.page.parent().expect("page has a parent"),
-                    &href,
-                ) {
+                let target = href.map_or_else(
+                    || {
+                        Err(format!(
+                            "rustdoc glob re-export has no link; cannot establish binding '{name}'"
+                        ))
+                    },
+                    |href| {
+                        local_link(
+                            self.docs,
+                            item.page.parent().expect("page has a parent"),
+                            &href,
+                        )
+                    },
+                );
+                match target {
                     Ok(page) => {
                         pending.push((page, remaining, uncertain | (remaining & !source_complete)))
                     }
@@ -2716,8 +2796,19 @@ impl<'a> HtmlLookup<'a> {
                 }
             }
         }
-        let unavailable = unavailable
-            .filter(|_| candidates.is_empty() || unavailable_namespaces & matched_namespaces != 0);
+        let unavailable = if unlinked_named {
+            Some(format!(
+                "rustdoc re-export for '{name}' has no link; no available rustdoc HTML page for that binding"
+            ))
+        } else if omitted_glob && !candidates.is_empty() {
+            Some(format!(
+                "cannot establish a unique binding for '{name}': a glob omitted from rustdoc may also supply it"
+            ))
+        } else {
+            unavailable.filter(|_| {
+                candidates.is_empty() || unavailable_namespaces & matched_namespaces != 0
+            })
+        };
         Ok((
             candidates.into_iter().collect(),
             uncertain_match || incomplete_namespaces & matched_namespaces != 0,
@@ -2729,13 +2820,15 @@ impl<'a> HtmlLookup<'a> {
         &mut self,
         item: &HtmlItem,
         name: &str,
-        type_only: bool,
+        namespaces: u8,
         through_glob: bool,
     ) -> Result<Bindings, String> {
         let docs = self.docs;
+        let type_only = namespaces == 1;
         let page = self.page(&item.page)?;
         let directory = item.page.parent().expect("page has a parent");
         let mut candidates = Vec::new();
+        let mut unlinked_named = false;
         if page_kind(&item.page) == Some("enum") {
             if page.variants.contains(name) {
                 candidates.push(HtmlItem {
@@ -2783,6 +2876,10 @@ impl<'a> HtmlLookup<'a> {
                 {
                     continue;
                 }
+                let Some(href) = href else {
+                    unlinked_named = true;
+                    continue;
+                };
                 let kind = page_kind(Path::new(href.split('#').next().unwrap_or(href)));
                 if type_only && kind.is_some_and(|kind| !type_kind(kind)) {
                     continue;
@@ -2791,9 +2888,9 @@ impl<'a> HtmlLookup<'a> {
             }
         }
         let globs = page.globs.clone();
-        let (shadowed, unavailable, source_complete) =
-            if page_kind(&item.page) == Some("enum") || (globs.is_empty() && !through_glob) {
-                (0, 0, 1 | 2 | 4)
+        let (shadowed, unavailable, source_complete, omitted_glob) =
+            if page_kind(&item.page) == Some("enum") {
+                (0, 0, 1 | 2 | 4, false)
             } else {
                 module_items(
                     docs,
@@ -2801,9 +2898,34 @@ impl<'a> HtmlLookup<'a> {
                     directory.strip_prefix(docs).expect("page is inside docs"),
                 )
                 .map(|(module, items)| {
-                    source_bindings(docs, &self.source_context, &module, &items, name)
+                    let (source_shadowed, public, complete) =
+                        source_bindings(docs, &self.source_context, &module, &items, name);
+                    let (shadowed, public, complete) = if !globs.is_empty() || through_glob {
+                        (source_shadowed, public, complete)
+                    } else {
+                        (0, 0, 1 | 2 | 4)
+                    };
+                    // Explicit source bindings take precedence over omitted globs.
+                    let omitted = omitted_source_glob_may_bind(
+                        docs,
+                        &self.source_context,
+                        &module,
+                        &items,
+                        name,
+                        namespaces & !source_shadowed,
+                    );
+                    (shadowed, public, complete, omitted)
                 })
-                .unwrap_or_default()
+                .unwrap_or((
+                    0,
+                    0,
+                    if globs.is_empty() && !through_glob {
+                        1 | 2 | 4
+                    } else {
+                        0
+                    },
+                    false,
+                ))
             };
         let mut bindings = Vec::new();
         for candidate in candidates {
@@ -2829,6 +2951,8 @@ impl<'a> HtmlLookup<'a> {
         }
         Ok(Bindings {
             explicit: bindings,
+            unlinked_named,
+            omitted_glob,
             globs,
             shadowed,
             unavailable,
@@ -2982,15 +3106,34 @@ fn atomic_write(
 pub(crate) fn write_markdown(docs: &Path, page: &Path) -> Result<PathBuf, String> {
     let source = follow_redirect(docs, page)?;
     let markdown = page.with_extension("md");
-    if let (Ok(html), Ok(md)) = (fs::metadata(&source), fs::metadata(&markdown))
+    let content = if source != page {
+        let relative = url::Url::from_file_path(&markdown)
+            .ok()
+            .zip(url::Url::from_file_path(source.with_extension("md")).ok())
+            .and_then(|(base, target)| base.make_relative(&target))
+            .ok_or_else(|| format!("cannot link {} to canonical Markdown", markdown.display()))?;
+        let content = format!("[Open the canonical documentation](<{relative}>)\n");
+        if fs::read_to_string(&markdown).is_ok_and(|saved| saved == content) {
+            return Ok(markdown);
+        }
+        content
+    } else if let (Ok(html), Ok(md)) = (fs::metadata(page), fs::metadata(&markdown))
         && md.is_file()
         && md.len() > 0
         && let (Ok(html), Ok(md)) = (html.modified(), md.modified())
         && md >= html
     {
         return Ok(markdown);
-    }
-    let html = read_html(&source)?;
+    } else {
+        markdown_content(page)?
+    };
+    atomic_write(&markdown, |file| file.write_all(content.as_bytes()))
+        .map_err(|error| format!("cannot write {}: {error}", markdown.display()))?;
+    Ok(markdown)
+}
+
+fn markdown_content(page: &Path) -> Result<String, String> {
+    let html = read_html(page)?;
     let main = html
         .split_once("<main>")
         .and_then(|(_, main)| main.rsplit_once("</main>").map(|(content, _)| content))
@@ -3023,9 +3166,7 @@ pub(crate) fn write_markdown(docs: &Path, page: &Path) -> Result<PathBuf, String
     if content.trim().is_empty() {
         return Err(format!("empty Markdown returned for {}", page.display()));
     }
-    atomic_write(&markdown, |file| file.write_all(content.as_bytes()))
-        .map_err(|error| format!("cannot write {}: {error}", markdown.display()))?;
-    Ok(markdown)
+    Ok(content)
 }
 
 // Rustdoc links type names inside signatures. Keep their text inside code.
@@ -3342,10 +3483,10 @@ mod tests {
             page.reexports,
             [(
                 "reexport.Alias".to_string(),
-                "struct.Other.html".to_string()
+                Some("struct.Other.html".to_string())
             )]
         );
-        assert_eq!(page.globs, ["exports/index.html"]);
+        assert_eq!(page.globs, [Some("exports/index.html".to_string())]);
         assert_eq!(page.variants, HashSet::from(["Present".to_string()]));
     }
 

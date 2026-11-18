@@ -244,7 +244,10 @@ fn modules_raw_identifiers_reexports_and_variants_follow_html() {
         assert!(report.contains(text), "missing {text}");
     }
     assert!(failure(query(dir.path(), "use alias::Hidden;", &[])).contains("not found"));
-    assert!(failure(query(dir.path(), "use alias::external::Kind;", &[])).contains("not found"));
+    assert!(
+        failure(query(dir.path(), "use alias::external::Kind;", &[]))
+            .contains("re-export for 'external' has no link")
+    );
     assert!(failure(query(dir.path(), "use alias::nested::Missing;", &[])).contains("not found"));
 }
 
@@ -289,6 +292,36 @@ pub mod b { #[doc(inline)] pub use crate::Café as Résumé; }
     assert!(equivalent.contains("import: use alias::r#cafe\u{301}::{self};"));
     assert!(equivalent.contains("import: use alias::r#cafe\u{301}::Choix::r#Cafe\u{301};"));
     assert!(equivalent.contains("import: use alias::Re\u{301}sume\u{301};"));
+}
+
+#[test]
+fn private_documentation_mode_is_rejected() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "struct Secret; mod inner { pub struct Exposed; } pub struct Public;",
+    )
+    .unwrap();
+    let response = root.join("rustdoc-args");
+    fs::write(&response, "--document-private-items\n").unwrap();
+    for (item, flags) in [
+        ("Secret", "--document-private-items".to_string()),
+        ("inner::Exposed", format!("@{}", response.display())),
+        ("Public", "--document-private-items".to_string()),
+    ] {
+        let output = query_command(root, &format!("use alias::{item};"), &[])
+            .env("RUSTDOCFLAGS", flags)
+            .output()
+            .unwrap();
+        let error = failure(output);
+        assert!(
+            error.contains("--document-private-items is incompatible with public API lookup"),
+            "{error}"
+        );
+    }
+    let report = success(query(root, "use alias::Public;", &[]));
+    assert!(report.contains("pub struct Public"), "{report}");
 }
 
 #[test]
@@ -502,6 +535,37 @@ fn external_build_only_packages_are_documented_in_isolation() {
     ));
     assert!(report.contains("pub struct Enabled"));
     assert!(report.contains("dependency: build"));
+}
+
+#[test]
+fn configured_build_directory_does_not_receive_excra_artifacts() {
+    let dir = project();
+    let root = dir.path();
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nbuild-dir = 'shared-build'\n",
+    )
+    .unwrap();
+    let report = success(query(root, "use alias::Record;", &[]));
+    let page = paths(&report, "source: ").remove(0);
+    let doc_build = page.ancestors().nth(3).unwrap();
+    let probe_build = root.join("target/excra/platform");
+    for (build, prefix) in [(doc_build, "api-"), (&probe_build, "excra-platform-")] {
+        let fingerprints = build.join("debug/.fingerprint");
+        let mut entries = fs::read_dir(&fingerprints)
+            .unwrap_or_else(|error| panic!("{}: {error}", fingerprints.display()));
+        assert!(
+            entries.any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix)),
+            "{} has no {prefix} fingerprint",
+            fingerprints.display()
+        );
+    }
+    assert!(!root.join("shared-build").exists());
 }
 
 #[test]
@@ -1506,6 +1570,21 @@ fn bad_imports_missing_packages_and_cargo_errors_are_explicit() {
 }
 
 #[test]
+fn closed_stdout_does_not_panic() {
+    let dir = project();
+    let query = query_command(dir.path(), "use alias::Record;", &[]);
+    let mut help = Command::new(env!("CARGO_BIN_EXE_excra"));
+    help.arg("--help");
+    for mut command in [help, query] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command.stdout(Stdio::from(writer)).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    }
+}
+
+#[test]
 fn help_and_relative_member_roots_work() {
     let output = Command::new(env!("CARGO_BIN_EXE_excra"))
         .arg("--help")
@@ -1520,6 +1599,96 @@ fn help_and_relative_member_roots_work() {
         .output()
         .unwrap();
     assert!(success(output).contains("pub struct Record"));
+}
+
+#[test]
+fn native_only_library_targets_are_unavailable_to_rust_imports() {
+    let dir = project();
+    let root = dir.path();
+    let manifest = root.join("api/Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    for (types, supported) in [
+        ("'cdylib'", false),
+        ("'staticlib'", false),
+        ("'rlib'", true),
+        ("'cdylib', 'rlib'", true),
+    ] {
+        fs::write(
+            &manifest,
+            format!("{original}\n[lib]\ncrate-type = [{types}]\n"),
+        )
+        .unwrap();
+        let output = query(root, "use alias::Record;", &[]);
+        if supported {
+            let report = success(output);
+            assert!(report.contains("pub struct Record"), "{types}: {report}");
+        } else {
+            let error = failure(output);
+            assert!(
+                error.contains("no Rust-linkable library target"),
+                "{types}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn default_package_selection_follows_the_member_manifest() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    member(
+        root,
+        ".",
+        "[package]\nname = 'top'\nversion = '0.1.0'\nedition = '2024'\n\
+         [workspace]\nmembers = ['app', 'top-api', 'member-api']\n\
+         [dependencies]\napi = { path = 'top-api', package = 'top-api' }",
+        "",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n\
+         [dependencies]\napi = { path = '../member-api', package = 'member-api' }",
+        "",
+    );
+    for (name, ty) in [("top-api", "u64"), ("member-api", "u8")] {
+        member(
+            root,
+            name,
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'"),
+            &format!("pub fn item(_: {ty}) {{}}"),
+        );
+    }
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    for (directory, package, ty) in [
+        (root.to_path_buf(), "top", "u64"),
+        (root.join("app"), "app", "u8"),
+    ] {
+        let report = success(
+            Command::new(env!("CARGO_BIN_EXE_excra"))
+                .arg("use api::item;")
+                .current_dir(directory)
+                .env("CARGO_NET_OFFLINE", "true")
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line == format!("package: {package}")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("pub fn item(_: {ty})")),
+            "{report}"
+        );
+    }
 }
 
 #[test]
@@ -1694,6 +1863,38 @@ fn unavailable_globs_do_not_block_independent_local_bindings() {
 }
 
 #[test]
+fn unlinked_reexports_cannot_hide_competing_definitions() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("inner/src/lib.rs"),
+        "pub fn item() {} pub fn Item() {}",
+    )
+    .unwrap();
+    let api = root.join("api/src/lib.rs");
+    fs::write(
+        &api,
+        "pub mod local { pub fn item() {} }\n\
+         #[doc(no_inline)] pub use local::*;\n\
+         #[doc(no_inline)] pub use inner::*;",
+    )
+    .unwrap();
+    let error = failure(query(root, "use alias::item;", &[]));
+    assert!(error.contains("glob re-export has no link"), "{error}");
+
+    fs::write(
+        &api,
+        "pub struct Item { pub field: u8 }\n#[doc(no_inline)] pub use inner::Item;",
+    )
+    .unwrap();
+    let error = failure(query(root, "use alias::Item;", &[]));
+    assert!(
+        error.contains("re-export for 'Item' has no link"),
+        "{error}"
+    );
+}
+
+#[test]
 fn unavailable_globs_cannot_hide_competing_definitions() {
     for nested in [false, true] {
         let dir = project();
@@ -1739,6 +1940,48 @@ fn unavailable_globs_cannot_hide_competing_definitions() {
         );
         let report = success(query(root, "use alias::local::Item;", &[]));
         assert!(report.contains("pub local: u8"), "{report}");
+    }
+}
+
+#[test]
+fn omitted_source_globs_can_compete_with_documented_globs() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(root.join("app/src/lib.rs"), "pub use alias::item;").unwrap();
+    for omitted in [
+        "#[doc(hidden)] #[doc(no_inline)] pub use beta::*;",
+        "use beta::*;",
+    ] {
+        for name in ["item", "other"] {
+            fs::write(
+                root.join("api/src/lib.rs"),
+                format!(
+                    "pub mod alpha {{ pub fn item(_: u8) {{}} }}\n\
+                         pub mod beta {{ pub fn {name}(_: u16) {{}} }}\n\
+                         #[doc(no_inline)] pub use alpha::*;\n{omitted}"
+                ),
+            )
+            .unwrap();
+            let checked = Command::new("cargo")
+                .args(["check", "--offline", "--locked", "--package", "app"])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            let output = query(root, "use alias::item;", &[]);
+            if name == "item" {
+                assert!(!checked.status.success());
+                assert!(
+                    String::from_utf8_lossy(&checked.stderr).contains("ambiguous"),
+                    "{checked:?}"
+                );
+                let error = failure(output);
+                assert!(error.contains("glob omitted from rustdoc"), "{error}");
+            } else {
+                success(checked);
+                let report = success(output);
+                assert!(report.contains("pub fn item(_: u8)"), "{report}");
+            }
+        }
     }
 }
 
@@ -3777,6 +4020,39 @@ pub mod globbed { pub mod Item {} }
 }
 
 #[test]
+fn markdown_redirects_link_to_the_canonical_markdown_page() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "mod imp { pub struct Item; } pub use imp::Item;",
+    )
+    .unwrap();
+    let report = success(query(root, "use alias::Item;", &[]));
+    let canonical = paths(&report, "markdown: ").remove(0);
+    let redirect = canonical.with_file_name("imp").join("struct.Item.md");
+    let content = fs::read_to_string(&redirect).unwrap();
+    let link = content
+        .split_once("](<")
+        .unwrap()
+        .1
+        .strip_suffix(">)\n")
+        .unwrap();
+    let destination = redirect
+        .parent()
+        .unwrap()
+        .join(link)
+        .canonicalize()
+        .unwrap();
+    assert_eq!(destination, canonical);
+    assert!(
+        fs::read_to_string(destination)
+            .unwrap()
+            .contains("pub struct Item")
+    );
+}
+
+#[test]
 fn empty_cached_markdown_is_repaired_and_concurrent_queries_are_complete() {
     let dir = project();
     let mut first = query_command(dir.path(), "use alias::Record;", &[]);
@@ -3800,6 +4076,51 @@ fn empty_cached_markdown_is_repaired_and_concurrent_queries_are_complete() {
     let repaired = success(query(dir.path(), "use alias::Record;", &[]));
     assert!(repaired.contains("pub struct Record"));
     assert!(!fs::read_to_string(markdown).unwrap().is_empty());
+}
+
+#[test]
+fn boolean_dependency_predicates_match_cargo() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(root.join("app/src/lib.rs"), "pub use alias::Record;").unwrap();
+    for (predicate, active) in [
+        ("true", true),
+        ("false", false),
+        ("all(not(false), any(false, true))", true),
+        ("any(not(true), all(true, false))", false),
+    ] {
+        fs::write(root.join("app/Cargo.toml"), format!(
+            "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n\
+             [target.'cfg({predicate})'.dependencies]\nalias = {{ package = 'api', path = '../api' }}\n",
+        )).unwrap();
+        success(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--offline"])
+                .current_dir(root)
+                .output()
+                .unwrap(),
+        );
+        let checked = Command::new("cargo")
+            .args(["check", "--offline", "--locked", "--package", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(checked.status.success(), active, "{predicate}: {checked:?}");
+        let output = query(root, "use alias::Record;", &[]);
+        if active {
+            let report = success(output);
+            assert!(
+                report.contains("pub struct Record"),
+                "{predicate}: {report}"
+            );
+        } else {
+            let error = failure(output);
+            assert!(
+                error.contains("not a direct dependency"),
+                "{predicate}: {error}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -4411,6 +4732,53 @@ fn proc_macro_dev_dependencies_keep_target_units_separate_from_normal_units() {
             assert!(!normal.contains("fn target_only("), "{report}");
             assert!(normal.contains("fn dev_feature("), "{report}");
         }
+    }
+}
+
+#[test]
+fn target_rustdoc_flags_preserve_previous_report_files() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "#[cfg(first)] pub fn item(_: u8) {}\n#[cfg(not(first))] pub fn item(_: u16) {}",
+    )
+    .unwrap();
+    let version = success(Command::new("rustc").arg("-vV").output().unwrap());
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let flags = format!(
+        "CARGO_TARGET_{}_RUSTDOCFLAGS",
+        host.replace('-', "_").to_ascii_uppercase()
+    );
+    let run = |enabled| {
+        let mut command = query_command(root, "use alias::item;", &["--target", host]);
+        command
+            .env_remove("RUSTDOCFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTDOCFLAGS");
+        if enabled {
+            command.env(&flags, "--cfg first");
+        } else {
+            command.env_remove(&flags);
+        }
+        success(command.output().unwrap())
+    };
+    let first = run(true);
+    assert!(first.contains("pub fn item(_: u8)"), "{first}");
+    let originals = ["source: ", "markdown: "].map(|label| {
+        let path = paths(&first, label).remove(0);
+        let bytes = fs::read(&path).unwrap();
+        (label, path, bytes)
+    });
+    let second = run(false);
+    assert!(second.contains("pub fn item(_: u16)"), "{second}");
+    for (label, path, bytes) in originals {
+        let new_path = paths(&second, label).remove(0);
+        assert_ne!(path, new_path);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert_ne!(fs::read(new_path).unwrap(), bytes);
     }
 }
 

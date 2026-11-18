@@ -9,6 +9,7 @@ use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
 use cli::{FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, ResolvedDependency, select_package};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -30,10 +31,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args = match cli::parse_command()? {
         ParsedCommand::Run(args) => args,
-        ParsedCommand::Help => {
-            println!("{}", cli::usage());
-            return Ok(());
-        }
+        ParsedCommand::Help => return write_output(&cli::usage()),
     };
     let imports = imports::parse_use_lines(&args.use_line)?;
     for import in &imports {
@@ -167,8 +165,16 @@ fn run() -> Result<(), String> {
         }
         reports.extend(reports_for_group);
     }
-    println!("{}", reports.join("\n"));
-    Ok(())
+    write_output(&reports.join("\n"))
+}
+
+fn write_output(output: &str) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match writeln!(stdout, "{output}").and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(format!("cannot write to stdout: {error}")),
+    }
 }
 
 fn package_features(package: &Package, selection: &FeatureSelection) -> FeatureSelection {

@@ -176,15 +176,16 @@ pub(crate) fn select_package<'a>(
         };
     }
 
-    if let Some(package) = metadata.root_package() {
-        return Ok(package);
-    }
-    // Metadata without a resolve graph does not identify the selected member.
+    // Without a resolve graph, Cargo metadata reports the workspace root package.
     if let Some(package) = metadata
-        .packages
+        .workspace_members
         .iter()
+        .filter_map(|id| package_by_id(&metadata.packages, id))
         .find(|package| package.manifest_path.as_std_path() == manifest_path)
     {
+        return Ok(package);
+    }
+    if let Some(package) = metadata.root_package() {
         return Ok(package);
     }
 
@@ -407,16 +408,17 @@ pub(crate) fn library_target(package: &Package) -> Result<&Target, String> {
         .targets
         .iter()
         .find(|target| is_library_target(target))
-        .ok_or_else(|| format!("package {} has no doc-able library target", package.name))
+        .ok_or_else(|| {
+            format!(
+                "package {} has no Rust-linkable library target",
+                package.name
+            )
+        })
 }
 
 pub(crate) fn is_library_target(target: &Target) -> bool {
-    target.kind.iter().any(|kind| {
-        matches!(
-            kind.as_str(),
-            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
-        )
-    })
+    let linkable = |kind: &String| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro");
+    target.kind.iter().any(linkable) && target.crate_types.iter().any(linkable)
 }
 
 pub(crate) fn package_spec(package: &Package) -> String {
@@ -523,7 +525,7 @@ edition = "2024"
     }
 
     #[test]
-    fn recognizes_every_cargo_library_crate_type() {
+    fn recognizes_rust_linkable_library_crate_types() {
         let metadata = metadata();
         let mut target = metadata
             .packages
@@ -533,8 +535,9 @@ edition = "2024"
             .targets[0]
             .clone();
 
-        for kind in ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"] {
+        for kind in ["lib", "rlib", "dylib", "proc-macro"] {
             target.kind = vec![kind.into()];
+            target.crate_types = vec![kind.into()];
             assert!(is_library_target(&target), "{kind}");
         }
         target.kind = vec!["example".into()];
@@ -620,7 +623,7 @@ edition = "2024"
         assert!(missing_metadata.contains("missing from cargo metadata"));
 
         let no_lib = library_target(package).unwrap_err();
-        assert!(no_lib.contains("no doc-able library target"));
+        assert!(no_lib.contains("no Rust-linkable library target"));
     }
 
     #[test]
