@@ -48,8 +48,9 @@ pub(crate) fn parse_use_lines(line: &str) -> Result<Vec<ImportPath>, String> {
 
 fn parse_item_use(line: &str) -> Result<ItemUse, String> {
     let text = line.trim();
-    let raw_item = with_semicolon(text);
-    match syn::parse_str::<ItemUse>(&raw_item) {
+    match syn::parse_str::<ItemUse>(text)
+        .or_else(|_| syn::parse_str::<ItemUse>(&format!("{text}\n;")))
+    {
         Ok(item) => return Ok(item),
         Err(raw_err) if starts_like_use_item(text) => {
             return Err(format!("invalid use import syntax: {raw_err}"));
@@ -57,24 +58,13 @@ fn parse_item_use(line: &str) -> Result<ItemUse, String> {
         Err(_) => {}
     }
 
-    let candidate = if text.ends_with(';') {
-        format!("use {text}")
-    } else {
-        format!("use {text};")
-    };
-    syn::parse_str::<ItemUse>(&candidate).map_err(|err| format!("invalid use import syntax: {err}"))
+    syn::parse_str::<ItemUse>(&format!("use {text}"))
+        .or_else(|_| syn::parse_str::<ItemUse>(&format!("use {text}\n;")))
+        .map_err(|err| format!("invalid use import syntax: {err}"))
 }
 
 fn starts_like_use_item(text: &str) -> bool {
     text.starts_with("use ") || text.starts_with("pub ") || text.starts_with("pub(")
-}
-
-fn with_semicolon(text: &str) -> String {
-    if text.ends_with(';') {
-        text.to_string()
-    } else {
-        format!("{text};")
-    }
 }
 
 fn collect_use_tree(
@@ -142,6 +132,19 @@ mod tests {
 
         let import = parse_use_line("use syn::ItemUse").unwrap();
         assert_eq!(import.full_path(), "syn::ItemUse");
+    }
+
+    #[test]
+    fn parses_complete_imports_and_shorthand_with_trailing_comments() {
+        for line in [
+            "use api::Api; /* API */",
+            "use api::Api; // API",
+            "use api::Api // API",
+            "api::Api; /* API */",
+            "api::Api // API",
+        ] {
+            assert_eq!(parse_use_line(line).unwrap().full_path(), "api::Api");
+        }
     }
 
     #[test]

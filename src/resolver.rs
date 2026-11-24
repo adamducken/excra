@@ -140,7 +140,7 @@ fn dependency_kind_order(kind: DependencyKind) -> u8 {
     }
 }
 
-pub(crate) fn is_rust_library_crate(crate_name: &str) -> bool {
+fn is_rust_library_crate(crate_name: &str) -> bool {
     matches!(
         crate::imports::identifier_key(crate_name).as_ref(),
         "std" | "core" | "alloc"
@@ -339,6 +339,11 @@ pub(crate) fn resolve_dependency<'a>(
 ) -> Result<Vec<ResolvedDependency<'a>>, ResolveError> {
     let crate_name = crate::imports::identifier_key(crate_name);
     let Some(entries) = dependencies.entries.get(crate_name.as_ref()) else {
+        if is_rust_library_crate(&crate_name) {
+            return Err(ResolveError::NotDirectDependency(format!(
+                "{crate_name} is part of the Rust standard library; use https://doc.rust-lang.org/{crate_name}/"
+            )));
+        }
         if let Some(excluded) = dependencies.excluded.get(crate_name.as_ref()) {
             let mut flags = Vec::new();
             if excluded.dev {

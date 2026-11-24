@@ -6,7 +6,7 @@ mod resolver;
 mod rustdoc_html;
 
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
-use cli::{FeatureSelection, ParsedCommand};
+use cli::{Consumer, FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, ResolvedDependency, select_package};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -34,15 +34,6 @@ fn run() -> Result<(), String> {
         ParsedCommand::Help => return write_output(&cli::usage()),
     };
     let imports = imports::parse_use_lines(&args.use_line)?;
-    for import in &imports {
-        if resolver::is_rust_library_crate(&import.crate_name) {
-            return Err(format!(
-                "{} is part of the Rust standard library; use https://doc.rust-lang.org/std/",
-                import.crate_name
-            ));
-        }
-    }
-
     let requested_manifest = args.root.join("Cargo.toml");
     let manifest = requested_manifest
         .canonicalize()
@@ -64,6 +55,24 @@ fn run() -> Result<(), String> {
         false,
     )?;
     let root = select_package(&metadata, &manifest, args.package.as_deref())?;
+    let proc_macro = root
+        .targets
+        .iter()
+        .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"));
+    let has_binary = root
+        .targets
+        .iter()
+        .any(|target| target.kind.iter().any(|kind| kind == "bin"));
+    let mixed = proc_macro && has_binary;
+    if mixed && args.consumer.is_none() {
+        return Err("selected package contains a proc-macro library and a binary; pass --consumer lib or --consumer bin".into());
+    }
+    if !mixed && args.consumer.is_some() {
+        return Err(
+            "--consumer applies to packages containing both a proc-macro library and a binary"
+                .into(),
+        );
+    }
     let target_platform = cargo_graph::platform(&manifest, &metadata, args.target.as_deref())?;
     let host_platform = cargo_graph::host_platform(&manifest, &metadata, args.target.as_deref())?;
     let feature_graph = cargo_graph::features(
@@ -74,6 +83,19 @@ fn run() -> Result<(), String> {
         args.target.as_deref(),
         args.include_dev,
     )?;
+    let feature_graph = if args.consumer == Some(Consumer::Binary) {
+        cargo_graph::binary_features(
+            &manifest,
+            &metadata,
+            root,
+            &metadata_features,
+            args.target.as_deref(),
+            args.include_dev,
+            &feature_graph,
+        )?
+    } else {
+        feature_graph
+    };
     let dependencies = resolver::package_dependencies_for_platform(
         &metadata,
         &root.id,
@@ -146,12 +168,10 @@ fn run() -> Result<(), String> {
                 host_context,
             )?;
             // Keep only one crate lock at a time, through every page read.
+            let mut lookup = docs.lookup();
+            let crate_name = dependency.target.name.replace('-', "_");
             for (index, (import, dependency, _)) in queries {
-                let page = rustdoc_html::find_page(
-                    &docs,
-                    &dependency.target.name.replace('-', "_"),
-                    import,
-                )?;
+                let page = lookup.find_page(&crate_name, import)?;
                 let markdown = page.with_extension("md");
                 reports_for_group[index] = render_report(
                     root,

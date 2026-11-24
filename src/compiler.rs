@@ -1,5 +1,5 @@
 use cargo_metadata::{Metadata, Package};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -11,6 +11,7 @@ const HTML_RUSTDOC: &str = "EXCRA_HTML_RUSTDOC";
 #[derive(Default, Hash)]
 pub(crate) struct Context {
     pub(crate) suppress_target_flags: bool,
+    pub(crate) lockfile: Option<PathBuf>,
     executable: Option<PathBuf>,
     general: Option<OsString>,
     workspace: Option<OsString>,
@@ -65,6 +66,7 @@ impl Context {
         members.sort();
         Ok(Self {
             suppress_target_flags: false,
+            lockfile: None,
             executable: Some(std::env::current_exe().map_err(|error| error.to_string())?),
             general,
             workspace: Some(workspace),
@@ -74,6 +76,9 @@ impl Context {
     }
 
     pub(crate) fn apply(&self, command: &mut Command) {
+        if let Some(lockfile) = &self.lockfile {
+            command.env(crate::cargo_graph::LOCKFILE_PATH_ENV, lockfile);
+        }
         if self.suppress_target_flags {
             // An empty encoded value overrides every source of target flags.
             command.env("CARGO_ENCODED_RUSTFLAGS", "");
@@ -143,27 +148,27 @@ fn wrapper(
     })
 }
 
+pub(crate) fn rustdoc_executable(manifest: &Path, configuration: &[(PathBuf, String)]) -> OsString {
+    wrapper(
+        manifest,
+        configuration,
+        "rustdoc",
+        "RUSTDOC",
+        "CARGO_BUILD_RUSTDOC",
+    )
+    .unwrap_or_else(|| "rustdoc".into())
+}
+
 pub(crate) fn validate_documentation_html(
     command: &mut Command,
-    manifest: &Path,
-    configuration: &[(PathBuf, String)],
+    rustdoc: &OsStr,
 ) -> Result<(), String> {
     command
         .env(
             "RUSTDOC",
             std::env::current_exe().map_err(|error| error.to_string())?,
         )
-        .env(
-            HTML_RUSTDOC,
-            wrapper(
-                manifest,
-                configuration,
-                "rustdoc",
-                "RUSTDOC",
-                "CARGO_BUILD_RUSTDOC",
-            )
-            .unwrap_or_else(|| "rustdoc".into()),
-        );
+        .env(HTML_RUSTDOC, rustdoc);
     Ok(())
 }
 

@@ -44,9 +44,16 @@ pub(crate) struct Args {
     pub(crate) use_line: String,
     pub(crate) package: Option<String>,
     pub(crate) target: Option<String>,
+    pub(crate) consumer: Option<Consumer>,
     pub(crate) include_dev: bool,
     pub(crate) include_build: bool,
     pub(crate) feature_selection: FeatureSelection,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Consumer {
+    Library,
+    Binary,
 }
 
 #[derive(Debug)]
@@ -63,6 +70,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
     let mut root = PathBuf::from(".");
     let mut package = None;
     let mut target = None;
+    let mut consumer = None;
     let mut include_dev = false;
     let mut include_build = false;
     let mut feature_selection = FeatureSelection::default();
@@ -81,6 +89,13 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
                     return Err("--target requires TRIPLE".to_string());
                 };
                 target = Some(unicode_value(value, "--target value")?);
+            }
+            Some("--consumer") => {
+                consumer = Some(match args.next().as_deref().and_then(OsStr::to_str) {
+                    Some("lib") => Consumer::Library,
+                    Some("bin") => Consumer::Binary,
+                    _ => return Err("--consumer requires lib or bin".into()),
+                });
             }
             Some("--package" | "-p") => {
                 let Some(value) = args.next() else {
@@ -135,6 +150,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
         use_line,
         package,
         target,
+        consumer,
         include_dev,
         include_build,
         feature_selection,
@@ -152,7 +168,7 @@ fn starts_with_dash(value: &OsStr) -> bool {
 }
 
 pub(crate) fn usage() -> String {
-    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build]\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)".to_string()
+    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build]\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)".to_string()
 }
 
 #[cfg(test)]

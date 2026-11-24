@@ -1353,6 +1353,73 @@ fn compiler_wrapper_distinguishes_probes_with_inherited_package_context() {
 
 #[test]
 #[cfg(unix)]
+fn cargo_include_behavior_follows_the_active_toolchain() {
+    let dir = project();
+    let root = dir.path();
+    let toolchains = [("nightly-2025-09-10", false), ("1.95.0", true)];
+    fs::create_dir(root.join(".cargo")).unwrap();
+    for (toolchain, loads_include) in toolchains {
+        let installed = Command::new("rustup")
+            .args(["run", toolchain, "cargo", "--version"])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !installed {
+            continue;
+        }
+        let check = || {
+            Command::new("cargo")
+                .args(["check", "--offline", "--locked", "-p", "app"])
+                .env("RUSTUP_TOOLCHAIN", toolchain)
+                .env_remove("CARGO_UNSTABLE_CONFIG_INCLUDE")
+                .current_dir(root)
+                .output()
+                .unwrap()
+        };
+        let ask = || {
+            query_command(root, "alias::Record", &[])
+                .env("RUSTUP_TOOLCHAIN", toolchain)
+                .env_remove("CARGO_UNSTABLE_CONFIG_INCLUDE")
+                .output()
+                .unwrap()
+        };
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "include = ['later.toml']\n",
+        )
+        .unwrap();
+        if loads_include {
+            assert!(!check().status.success());
+            assert!(failure(ask()).contains("later.toml"));
+        } else {
+            success(check());
+            success(ask());
+        }
+        let included = root.join(".cargo/later.toml");
+        fs::write(
+            &included,
+            "[build]\nrustc-workspace-wrapper = './missing-wrapper'\n",
+        )
+        .unwrap();
+        if loads_include {
+            assert!(!check().status.success());
+            assert!(failure(ask()).contains("missing-wrapper"));
+        } else {
+            success(check());
+            success(ask());
+            fs::write(
+                root.join(".cargo/config.toml"),
+                "include = ['later.toml']\n[unstable]\nconfig-include = true\n",
+            )
+            .unwrap();
+            assert!(!check().status.success());
+            assert!(failure(ask()).contains("missing-wrapper"));
+        }
+        fs::remove_file(included).unwrap();
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn repeated_configuration_includes_preserve_workspace_wrapper_precedence() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1500,6 +1567,70 @@ fn relative_cargo_home_preserves_workspace_wrappers_from_both_invocation_directo
 }
 
 #[test]
+fn configured_lockfiles_are_preserved() {
+    let version = Command::new("cargo").arg("--version").output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    let mut version = version.split_whitespace().nth(1).unwrap().split('.');
+    let major: u32 = version.next().unwrap().parse().unwrap();
+    let minor: u32 = version.next().unwrap().parse().unwrap();
+    if (major, minor) < (1, 97) {
+        return;
+    }
+    for setting in [false, true] {
+        let dir = project();
+        let root = dir.path();
+        fs::create_dir(root.join("pins")).unwrap();
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            "[resolver]\nlockfile-path = 'pins/Cargo.lock'\n",
+        )
+        .unwrap();
+        let directory = if setting {
+            fs::create_dir(root.join("environment")).unwrap();
+            "environment"
+        } else {
+            "pins"
+        };
+        let lockfile = root.join(directory).join("Cargo.lock");
+        fs::rename(root.join("Cargo.lock"), &lockfile).unwrap();
+        let original = fs::read(&lockfile).unwrap();
+        let configure = |command: &mut Command| {
+            command.env_remove("CARGO_RESOLVER_LOCKFILE_PATH");
+            if setting {
+                command.env("CARGO_RESOLVER_LOCKFILE_PATH", "environment/Cargo.lock");
+            }
+        };
+        let mut query = query_command(root, "use alias::Record;", &[]);
+        configure(&mut query);
+        success(query.output().unwrap());
+        assert_eq!(fs::read(&lockfile).unwrap(), original);
+
+        let mut query = query_command(root, "use alias::Missing;", &[]);
+        configure(&mut query);
+        assert!(failure(query.output().unwrap()).contains("Missing"));
+        assert_eq!(fs::read(&lockfile).unwrap(), original);
+
+        let mut build = Command::new("cargo");
+        build
+            .current_dir(root)
+            .args(["build", "--offline", "--locked", "-p", "app"]);
+        configure(&mut build);
+        let output = build.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&lockfile).unwrap(), original);
+        assert!(!root.join("Cargo.lock").exists());
+        if setting {
+            assert!(!root.join("pins/Cargo.lock").exists());
+        }
+    }
+}
+
+#[test]
 fn missing_or_stale_lockfiles_are_not_changed() {
     let dir = project();
     let lock = fs::read(dir.path().join("Cargo.lock")).unwrap();
@@ -1522,6 +1653,31 @@ fn missing_or_stale_lockfiles_are_not_changed() {
             .contains("Cargo.lock is missing or stale")
     );
     assert!(!dir.path().join("Cargo.lock").exists());
+}
+
+#[test]
+fn active_dependency_aliases_can_use_standard_library_names() {
+    let dir = project();
+    let root = dir.path();
+    let manifest = root.join("app/Cargo.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("alias", "core"),
+    )
+    .unwrap();
+    fs::write(root.join("app/src/lib.rs"), "pub use core::Record;").unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--locked", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let report = success(query(root, "core::Record", &[]));
+    assert!(report.contains("pub struct Record"), "{report}");
+    assert!(failure(query(root, "std::fmt::Debug", &[])).contains("standard library"));
 }
 
 #[test]
@@ -1941,6 +2097,20 @@ fn unavailable_globs_cannot_hide_competing_definitions() {
         let report = success(query(root, "use alias::local::Item;", &[]));
         assert!(report.contains("pub local: u8"), "{report}");
     }
+}
+
+#[test]
+fn omitted_private_globs_do_not_block_direct_declarations() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "use std::fmt::*; pub struct Api; pub fn example() {}",
+    )
+    .unwrap();
+    let report = success(query(root, "use alias::{Api, example};", &[]));
+    assert!(report.contains("pub struct Api"), "{report}");
+    assert!(report.contains("pub fn example()"), "{report}");
 }
 
 #[test]
@@ -4551,6 +4721,130 @@ fn git_siblings_keep_resolved_sources_revisions_and_unified_features() {
 }
 
 #[test]
+fn mixed_proc_macro_packages_select_binary_or_library_dependencies() {
+    let dir = project();
+    let root = dir.path();
+    let version = success(Command::new("rustc").arg("-vV").output().unwrap());
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let android = "aarch64-linux-android";
+    let libdir = success(
+        Command::new("rustc")
+            .args(["--target", android, "--print", "target-libdir"])
+            .output()
+            .unwrap(),
+    );
+    let target = if Path::new(libdir.trim()).is_dir() && host != android {
+        android
+    } else {
+        host
+    };
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+alias = { package = "api", path = "../api", optional = true }
+inner = { path = "../inner" }
+[features]
+default = ["dep:alias"]
+"#,
+        "const _: Option<alias::Host> = None;",
+    );
+    fs::write(
+        root.join("app/src/main.rs"),
+        "fn main() { let _: Option<alias::Target> = None; }",
+    )
+    .unwrap();
+    member(
+        root,
+        "inner",
+        r#"
+[package]
+name = "inner"
+version = "0.1.0"
+edition = "2024"
+[features]
+forwarded = []
+"#,
+        "#[cfg(feature = \"forwarded\")] pub struct Forwarded;",
+    );
+    let api = root.join("api/Cargo.toml");
+    fs::write(
+        &api,
+        fs::read_to_string(&api).unwrap()
+            + "\n[build-dependencies]\ninner = { path = '../inner' }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/build.rs"),
+        "fn main() { let _: Option<inner::Forwarded> = None; }",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#![allow(unexpected_cfgs)]
+#[cfg(any(target_os = "android", binary_context))]
+pub struct Target;
+#[cfg(not(any(target_os = "android", binary_context)))]
+pub struct Host;
+"#,
+    )
+    .unwrap();
+    let cargo_flags = [
+        "--offline",
+        "--package",
+        "app",
+        "--target",
+        target,
+        "--features",
+        "inner/forwarded",
+    ];
+    for consumer in [["--bin", "app"].as_slice(), ["--lib"].as_slice()] {
+        success(
+            Command::new("cargo")
+                .arg("check")
+                .args(cargo_flags)
+                .args(consumer)
+                .current_dir(root)
+                .env("RUSTFLAGS", "--cfg binary_context")
+                .output()
+                .unwrap(),
+        );
+    }
+    let lookup = |item: &str, flags: &[&str]| {
+        query_command(
+            root,
+            item,
+            &["--target", target, "--features", "inner/forwarded"],
+        )
+        .args(flags)
+        .env("RUSTFLAGS", "--cfg binary_context")
+        .output()
+        .unwrap()
+    };
+    assert!(failure(lookup("alias::Target", &[])).contains("--consumer"));
+    for (consumer, present, absent) in [("bin", "Target", "Host"), ("lib", "Host", "Target")] {
+        let flags = ["--consumer", consumer];
+        let report = success(lookup(&format!("alias::{present}"), &flags));
+        assert!(
+            report.contains(&format!("pub struct {present}")),
+            "{report}"
+        );
+        assert!(failure(lookup(&format!("alias::{absent}"), &flags)).contains(absent));
+    }
+}
+
+#[test]
 fn proc_macro_consumers_query_ordinary_dependencies_in_the_host_context() {
     let dir = project();
     let root = dir.path();
@@ -4732,6 +5026,104 @@ fn proc_macro_dev_dependencies_keep_target_units_separate_from_normal_units() {
             assert!(!normal.contains("fn target_only("), "{report}");
             assert!(normal.contains("fn dev_feature("), "{report}");
         }
+    }
+}
+
+#[test]
+fn project_toolchain_changes_preserve_previous_reports() {
+    let version = |toolchain| {
+        Command::new("rustup")
+            .args(["run", toolchain, "rustc", "--version"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout)
+    };
+    let (Some(old), Some(stable)) = (version("1.95.0"), version("stable")) else {
+        return;
+    };
+    if old == stable {
+        return;
+    }
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/build.rs"),
+        r#"
+fn main() {
+    let rustc = std::env::var_os("RUSTC").unwrap();
+    let version = std::process::Command::new(rustc).arg("--version").output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    println!("cargo::rustc-check-cfg=cfg(old_toolchain)");
+    if version.starts_with("rustc 1.95.0 ") {
+        println!("cargo::rustc-cfg=old_toolchain");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#[cfg(old_toolchain)] pub struct Old;
+#[cfg(not(old_toolchain))] pub struct New;
+"#,
+    )
+    .unwrap();
+    let lookup = |toolchain: &str, item: &str| {
+        fs::write(
+            root.join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel = '{toolchain}'\n"),
+        )
+        .unwrap();
+        success(
+            query_command(root, item, &[])
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .output()
+                .unwrap(),
+        )
+    };
+    let first = lookup("1.95.0", "alias::Old");
+    let saved = ["source: ", "markdown: "].map(|field| {
+        let path = paths(&first, field).remove(0);
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let second = lookup("stable", "alias::New");
+    assert!(first.contains("pub struct Old"));
+    assert!(second.contains("pub struct New"));
+    for ((path, expected), field) in saved.into_iter().zip(["source: ", "markdown: "]) {
+        assert_ne!(path, paths(&second, field)[0]);
+        assert_eq!(fs::read(path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn editing_rustdoc_response_files_selects_new_cached_docs() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "#![allow(unexpected_cfgs)]\n#[cfg(choice_a)] pub struct First;\n#[cfg(choice_b)] pub struct Second;",
+    )
+    .unwrap();
+    let flags = root.join("api/doc-flags");
+    for argument in [format!("@{}", flags.display()), "@doc-flags".into()] {
+        let lookup = |item: &str| {
+            query_command(root, item, &[])
+                .env("RUSTDOCFLAGS", &argument)
+                .env_remove("CARGO_ENCODED_RUSTDOCFLAGS")
+                .output()
+                .unwrap()
+        };
+        fs::write(&flags, "--cfg\nchoice_a\n").unwrap();
+        let first = success(lookup("alias::First"));
+        fs::write(&flags, "--cfg\nchoice_b\n").unwrap();
+        let second = success(lookup("alias::Second"));
+        assert!(failure(lookup("alias::First")).contains("First"));
+        assert!(first.contains("pub struct First"));
+        assert!(second.contains("pub struct Second"));
+        assert_ne!(paths(&first, "source: "), paths(&second, "source: "));
     }
 }
 

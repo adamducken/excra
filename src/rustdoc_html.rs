@@ -24,6 +24,12 @@ pub(crate) struct Documentation {
     _generation_lock: fs::File,
 }
 
+impl Documentation {
+    pub(crate) fn lookup(&self) -> HtmlLookup<'_> {
+        HtmlLookup::new(&self.directory, &self.external_crates, &self.source_context)
+    }
+}
+
 struct ExternalCrate {
     parent: UnitKey,
     name: String,
@@ -44,22 +50,45 @@ pub(crate) fn generate(
     let configuration = cargo_graph::cargo_configuration(manifest)?;
     let mut compiler = crate::compiler::Context::new(manifest, metadata, &configuration)?;
     let targeted = cargo_graph::targeted(target, &configuration);
+    let rustc_version = cargo_graph::compiler_version(manifest, metadata)?;
     let host = if host_context && targeted {
-        Some(cargo_graph::host_triple(manifest, metadata)?)
+        Some(cargo_graph::reported_host(&rustc_version)?)
     } else {
         None
     };
-    let target = host.as_deref().or(target);
+    let target = host.or(target);
     let suppress_target_flags = host_context && targeted;
     compiler.suppress_target_flags = suppress_target_flags;
     let effective_target =
         cargo_graph::platform_with_context(manifest, metadata, target, &compiler)?;
     let contents = documentation_manifest(metadata, graph, package, host_context)?;
-    let lock = fs::read(metadata.workspace_root.join("Cargo.lock"))
-        .map_err(|error| format!("cannot read workspace Cargo.lock: {error}"))?;
+    let configured_lockfile = cargo_graph::configured_lockfile(manifest, &configuration)?;
+    let lockfile = configured_lockfile.clone().unwrap_or_else(|| {
+        metadata
+            .workspace_root
+            .join("Cargo.lock")
+            .into_std_path_buf()
+    });
+    let lock = fs::read(&lockfile)
+        .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v5").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v6").hash(&mut identity);
+    rustc_version.hash(&mut identity);
+    let rustdoc = crate::compiler::rustdoc_executable(manifest, &configuration);
+    rustdoc.hash(&mut identity);
+    let rustdoc_version = Command::new(&rustdoc)
+        .current_dir(manifest.parent().expect("manifest has a parent"))
+        .arg("-vV")
+        .output();
+    if let Ok(output) = rustdoc_version
+        && output.status.success()
+    {
+        output.stdout.hash(&mut identity);
+    } else {
+        // Some rustdoc wrappers only accept documentation invocations.
+        std::env::var_os("PATH").hash(&mut identity);
+    }
     package_spec(package).hash(&mut identity);
     package.manifest_path.hash(&mut identity);
     contents.hash(&mut identity);
@@ -97,6 +126,16 @@ pub(crate) fn generate(
         .collect::<Vec<_>>();
     target_flags.sort();
     target_flags.hash(&mut identity);
+    let rustdoc_directory = package
+        .manifest_path
+        .parent()
+        .expect("manifest has a parent");
+    hash_rustdoc_response_files(
+        rustdoc_directory.as_std_path(),
+        &configuration,
+        &target_flags,
+        &mut identity,
+    );
     lock.hash(&mut identity);
     configuration.hash(&mut identity);
     compiler.hash(&mut identity);
@@ -118,8 +157,9 @@ pub(crate) fn generate(
         .lock()
         .map_err(|error| format!("cannot lock documentation cache: {error}"))?;
     let generated_manifest = generation.join("Cargo.toml");
+    let generated_lockfile = generation.join("Cargo.lock");
     if fs::read_to_string(&generated_manifest).ok().as_deref() != Some(&contents) {
-        atomic_write(generation.join("Cargo.lock").as_std_path(), |file| {
+        atomic_write(generated_lockfile.as_std_path(), |file| {
             file.write_all(&lock)
         })
         .and_then(|()| atomic_write(generation.join("lib.rs").as_std_path(), |_| Ok(())))
@@ -131,11 +171,20 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot prepare documentation manifest: {error}"))?;
     }
     // The copied lockfile pins the original registry versions and Git revisions.
-    let generated_metadata = MetadataCommand::new()
+    let mut metadata_command = MetadataCommand::new();
+    metadata_command
         .cargo_path("cargo")
         .manifest_path(&generated_manifest)
         .current_dir(manifest.parent().expect("manifest has a parent"))
-        .other_options(vec!["--offline".into()])
+        .other_options(vec!["--offline".into()]);
+    if configured_lockfile.is_some() {
+        metadata_command.env(
+            cargo_graph::LOCKFILE_PATH_ENV,
+            generated_lockfile.as_std_path(),
+        );
+        compiler.lockfile = Some(generated_lockfile.into_std_path_buf());
+    }
+    let generated_metadata = metadata_command
         .exec()
         .map_err(|error| format!("cannot resolve documentation manifest: {error}"))?;
     let documented = generated_metadata
@@ -219,7 +268,7 @@ pub(crate) fn generate(
         command.args(["--target", target]);
     }
     compiler.apply(&mut command);
-    crate::compiler::validate_documentation_html(&mut command, manifest, &configuration)?;
+    crate::compiler::validate_documentation_html(&mut command, &rustdoc)?;
     let output = command
         .stderr(Stdio::inherit())
         .output()
@@ -307,6 +356,64 @@ pub(crate) fn generate(
     })
 }
 
+fn hash_rustdoc_response_files(
+    directory: &Path,
+    configuration: &[(PathBuf, String)],
+    target_flags: &[(std::ffi::OsString, std::ffi::OsString)],
+    identity: &mut impl Hasher,
+) {
+    let mut hash_argument = |flag: &str| {
+        if let Some(file) = flag.strip_prefix('@') {
+            let path = directory.join(file);
+            fs::read(path).ok().hash(identity);
+            if let Some(file) = file.strip_prefix("shell:") {
+                fs::read(directory.join(file)).ok().hash(identity);
+            }
+        }
+    };
+    for (name, separator) in [
+        ("CARGO_ENCODED_RUSTDOCFLAGS", '\x1f'),
+        ("RUSTDOCFLAGS", ' '),
+        ("CARGO_BUILD_RUSTDOCFLAGS", ' '),
+    ] {
+        if let Ok(flags) = std::env::var(name) {
+            flags.split(separator).for_each(&mut hash_argument);
+        }
+    }
+    for (name, flags) in target_flags {
+        if name.to_string_lossy().ends_with("_RUSTDOCFLAGS") {
+            flags
+                .to_string_lossy()
+                .split(' ')
+                .for_each(&mut hash_argument);
+        }
+    }
+    for (_, contents) in configuration {
+        let Ok(table) = contents.parse::<toml::Table>() else {
+            continue;
+        };
+        let build = table.get("build").into_iter();
+        let targets = table
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|table| table.values());
+        for flags in build
+            .chain(targets)
+            .filter_map(|table| table.get("rustdocflags"))
+        {
+            if let Some(flags) = flags.as_str() {
+                flags.split(' ').for_each(&mut hash_argument);
+            } else if let Some(flags) = flags.as_array() {
+                flags
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .for_each(&mut hash_argument);
+            }
+        }
+    }
+}
+
 fn documentation_manifest(
     metadata: &Metadata,
     graph: &FeatureGraph,
@@ -374,7 +481,7 @@ fn documentation_manifest(
     Ok(manifest)
 }
 
-fn resolver_version(metadata: &Metadata) -> Result<String, String> {
+pub(crate) fn resolver_version(metadata: &Metadata) -> Result<String, String> {
     let manifest = metadata.workspace_root.join("Cargo.toml");
     let contents = fs::read_to_string(&manifest)
         .map_err(|error| format!("cannot read workspace manifest: {error}"))?;
@@ -430,24 +537,29 @@ fn dependency_source(package: &Package) -> Result<String, String> {
         return Ok(format!("{version}, registry-index = {}", quoted(index)));
     }
     if let Some(git) = source.repr.strip_prefix("git+") {
-        let mut url =
-            url::Url::parse(git).map_err(|error| format!("invalid Cargo git source: {error}"))?;
-        let query = url
-            .query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
-        url.set_fragment(None);
-        url.set_query(None);
-        let mut source = format!("{version}, git = {}", quoted(url.as_str()));
+        let (url, query) = git_location(git)?;
+        let mut source = format!("{version}, git = {}", quoted(&url));
         for (key, value) in query {
-            if !matches!(key.as_str(), "branch" | "tag" | "rev") {
-                return Err(format!("unsupported Cargo git source parameter: {key}"));
-            }
             source.push_str(&format!(", {key} = {}", quoted(&value)));
         }
         return Ok(source);
     }
     Err(format!("unsupported Cargo source: {source}"))
+}
+
+pub(crate) fn git_location(git: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let mut url =
+        url::Url::parse(git).map_err(|error| format!("invalid Cargo git source: {error}"))?;
+    let mut query = Vec::new();
+    for (key, value) in url.query_pairs() {
+        if !matches!(key.as_ref(), "branch" | "tag" | "rev") {
+            return Err(format!("unsupported Cargo git source parameter: {key}"));
+        }
+        query.push((key.into_owned(), value.into_owned()));
+    }
+    url.set_fragment(None);
+    url.set_query(None);
+    Ok((url.into(), query))
 }
 
 fn convert_crate(docs: &Path, directory: &Path) -> Result<(), String> {
@@ -618,9 +730,12 @@ struct SourceContext {
 struct SourceCache {
     paths: HashMap<SourceQuery, Option<SourcePath>>,
     globs: HashMap<SourceQuery, Option<HashSet<SourcePath>>>,
+    files: HashMap<PathBuf, Option<syn::File>>,
     cycles: usize,
     #[cfg(test)]
     expansions: usize,
+    #[cfg(test)]
+    module_reads: usize,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -634,6 +749,24 @@ struct SourceQuery {
 }
 
 impl SourceContext {
+    fn module_source(&self, docs: &Path, path: &Path) -> Option<syn::File> {
+        if let Some(syntax) = self.cache.borrow().files.get(path) {
+            return syntax.clone();
+        }
+        let syntax = if self.external_source.is_some() {
+            external_source_file(path)
+        } else {
+            source_link(docs, path).and_then(|source| source_file(&source.page))
+        };
+        let mut cache = self.cache.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.module_reads += 1;
+        }
+        cache.files.insert(path.to_path_buf(), syntax.clone());
+        syntax
+    }
+
     fn for_lookup(&self) -> Self {
         Self {
             cfg: self.cfg.clone(),
@@ -1088,11 +1221,9 @@ fn module_items_with_visited(
         .as_ref()
         .and_then(|source| source.parent())
         .map(Path::to_path_buf);
-    let syntax = if let Some(source) = &context.external_source {
-        external_source_file(source)?
-    } else {
-        source_file(&source_link(docs, &directory.join("index.html"))?.page)?
-    };
+    let index = directory.join("index.html");
+    let syntax =
+        context.module_source(docs, context.external_source.as_deref().unwrap_or(&index))?;
     if !plain_attributes(&syntax.attrs) {
         return None;
     }
@@ -1162,10 +1293,9 @@ fn module_items_with_visited(
                 (false, true) => nested,
                 _ => return None,
             };
-            external_source_file(&file)?.items
+            context.module_source(docs, &file)?.items
         } else {
-            let source = source_link(docs, &directory.join("index.html"))?;
-            let syntax = source_file(&source.page)?;
+            let syntax = context.module_source(docs, &directory.join("index.html"))?;
             if !plain_attributes(&syntax.attrs) {
                 return None;
             }
@@ -1521,6 +1651,7 @@ fn source_bindings(
     module: &Path,
     items: &[syn::Item],
     name: &str,
+    namespaces: u8,
 ) -> (u8, u8, u8) {
     let mut shadowed = 0;
     let mut public = 0;
@@ -1595,7 +1726,7 @@ fn source_bindings(
     } else {
         0
     };
-    if module.components().count() == 1 {
+    if namespaces & 4 != 0 && module.components().count() == 1 {
         let macros = exported_macros(docs, context, module, items, name);
         if macros.found {
             shadowed |= 4;
@@ -1608,22 +1739,25 @@ fn source_bindings(
     (shadowed, public, complete & !uncertain_imports)
 }
 
-fn omitted_source_glob_may_bind(
+fn omitted_source_glob_namespaces(
     docs: &Path,
     context: &SourceContext,
     module: &Path,
     items: &[syn::Item],
     name: &str,
     namespaces: u8,
-) -> bool {
-    namespaces != 0
-        && items.iter().any(|item| {
-            let syn::Item::Use(item) = item else {
-                return false;
-            };
-            if matches!(item.vis, syn::Visibility::Public(_))
-                && !item.attrs.iter().any(|attr| {
-                    attr.path().is_ident("doc")
+) -> u8 {
+    [1, 2, 4]
+        .into_iter()
+        .filter(|namespace| namespaces & namespace != 0)
+        .filter(|&namespace| {
+            items.iter().any(|item| {
+                let syn::Item::Use(item) = item else {
+                    return false;
+                };
+                if matches!(item.vis, syn::Visibility::Public(_))
+                    && !item.attrs.iter().any(|attr| {
+                        attr.path().is_ident("doc")
                 && attr
                     .parse_args_with(
                         syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
@@ -1633,41 +1767,43 @@ fn omitted_source_glob_may_bind(
                             |meta| matches!(meta, syn::Meta::Path(path) if path.is_ident("hidden")),
                         )
                     })
-                })
-            {
-                return false;
-            }
-            let mut targets = Vec::new();
-            reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
-            targets.into_iter().any(|(glob, mut path)| {
-                if !glob {
+                    })
+                {
                     return false;
                 }
-                path.pop();
-                let mut visited = HashSet::new();
-                let Some(SourcePath::Local(target)) = resolve_source_path(
-                    docs,
-                    context,
-                    module,
-                    item.leading_colon.is_some(),
-                    path,
-                    1,
-                    &mut visited,
-                ) else {
-                    return true;
-                };
-                source_glob_bindings(
-                    docs,
-                    context,
-                    &target.iter().collect::<PathBuf>(),
-                    module,
-                    name,
-                    namespaces,
-                    &mut visited,
-                )
-                .is_none_or(|bindings| !bindings.is_empty())
+                let mut targets = Vec::new();
+                reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
+                targets.into_iter().any(|(glob, mut path)| {
+                    if !glob {
+                        return false;
+                    }
+                    path.pop();
+                    let mut visited = HashSet::new();
+                    let Some(SourcePath::Local(target)) = resolve_source_path(
+                        docs,
+                        context,
+                        module,
+                        item.leading_colon.is_some(),
+                        path,
+                        1,
+                        &mut visited,
+                    ) else {
+                        return true;
+                    };
+                    source_glob_bindings(
+                        docs,
+                        context,
+                        &target.iter().collect::<PathBuf>(),
+                        module,
+                        name,
+                        namespace,
+                        &mut visited,
+                    )
+                    .is_none_or(|bindings| !bindings.is_empty())
+                })
             })
         })
+        .fold(0, |all, namespace| all | namespace)
 }
 
 fn declared_reexport(
@@ -2316,60 +2452,6 @@ impl HtmlItem {
     }
 }
 
-pub(crate) fn find_page(
-    documentation: &Documentation,
-    crate_name: &str,
-    import: &ImportPath,
-) -> Result<PathBuf, String> {
-    let docs = &documentation.directory;
-    let mut lookup = HtmlLookup::new(
-        docs,
-        &documentation.external_crates,
-        &documentation.source_context,
-    );
-    let mut item = HtmlItem::new(docs.join(crate_name).join("index.html"));
-    for (index, name) in import
-        .segments
-        .iter()
-        .chain(std::iter::once(&import.item))
-        .enumerate()
-    {
-        item = lookup.follow_redirect(&item)?;
-        let name = identifier_key(name);
-        if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
-            return Err(format!(
-                "item '{}' has no rustdoc HTML page",
-                import.full_path()
-            ));
-        }
-        let type_only = index < import.segments.len() || import.self_parent;
-        let candidates = lookup.candidates(&item, name.as_ref(), type_only)?;
-        item = match candidates.as_slice() {
-            [item] => item.clone(),
-            [] => {
-                return Err(format!(
-                    "item '{}' not found in rustdoc HTML",
-                    import.full_path()
-                ));
-            }
-            _ => {
-                return Err(format!(
-                    "ambiguous rustdoc HTML matches for item '{}'; cannot establish one canonical definition",
-                    import.full_path()
-                ));
-            }
-        };
-    }
-    let item = lookup.follow_redirect(&item)?;
-    if import.self_parent && !matches!(item.kind(), Some("index" | "enum" | "trait")) {
-        return Err(format!(
-            "item '{}' cannot be a self import parent; expected a module, enum, or trait",
-            import.full_path()
-        ));
-    }
-    Ok(item.page)
-}
-
 struct ParsedPage {
     html: String,
     links: HashSet<String>,
@@ -2383,7 +2465,7 @@ struct ParsedPage {
 struct Bindings {
     explicit: Vec<(HtmlItem, u8)>,
     unlinked_named: bool,
-    omitted_glob: bool,
+    omitted_glob: u8,
     globs: Vec<Option<String>>,
     shadowed: u8,
     unavailable: u8,
@@ -2572,7 +2654,7 @@ impl HtmlVisitor for ExportBindings {
     }
 }
 
-struct HtmlLookup<'a> {
+pub(crate) struct HtmlLookup<'a> {
     docs: &'a Path,
     external_crates: &'a [ExternalCrate],
     source_context: SourceContext,
@@ -2597,6 +2679,54 @@ impl<'a> HtmlLookup<'a> {
             #[cfg(test)]
             expansions: 0,
         }
+    }
+
+    pub(crate) fn find_page(
+        &mut self,
+        crate_name: &str,
+        import: &ImportPath,
+    ) -> Result<PathBuf, String> {
+        let mut item = HtmlItem::new(self.docs.join(crate_name).join("index.html"));
+        for (index, name) in import
+            .segments
+            .iter()
+            .chain(std::iter::once(&import.item))
+            .enumerate()
+        {
+            item = self.follow_redirect(&item)?;
+            let name = identifier_key(name);
+            if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
+                return Err(format!(
+                    "item '{}' has no rustdoc HTML page",
+                    import.full_path()
+                ));
+            }
+            let type_only = index < import.segments.len() || import.self_parent;
+            let candidates = self.candidates(&item, name.as_ref(), type_only)?;
+            item = match candidates.as_slice() {
+                [item] => item.clone(),
+                [] => {
+                    return Err(format!(
+                        "item '{}' not found in rustdoc HTML",
+                        import.full_path()
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "ambiguous rustdoc HTML matches for item '{}'; cannot establish one canonical definition",
+                        import.full_path()
+                    ));
+                }
+            };
+        }
+        let item = self.follow_redirect(&item)?;
+        if import.self_parent && !matches!(item.kind(), Some("index" | "enum" | "trait")) {
+            return Err(format!(
+                "item '{}' cannot be a self import parent; expected a module, enum, or trait",
+                import.full_path()
+            ));
+        }
+        Ok(item.page)
     }
 
     fn page(&mut self, path: &Path) -> Result<&ParsedPage, String> {
@@ -2698,7 +2828,7 @@ impl<'a> HtmlLookup<'a> {
         let mut unavailable = None;
         let mut unavailable_namespaces = 0;
         let mut unlinked_named = false;
-        let mut omitted_glob = false;
+        let mut omitted_glob = 0;
         while let Some((item, namespaces, uncertain)) = pending.pop() {
             let item = match self.follow_redirect(&item) {
                 Ok(item) => item,
@@ -2800,7 +2930,7 @@ impl<'a> HtmlLookup<'a> {
             Some(format!(
                 "rustdoc re-export for '{name}' has no link; no available rustdoc HTML page for that binding"
             ))
-        } else if omitted_glob && !candidates.is_empty() {
+        } else if omitted_glob & matched_namespaces != 0 {
             Some(format!(
                 "cannot establish a unique binding for '{name}': a glob omitted from rustdoc may also supply it"
             ))
@@ -2888,45 +3018,6 @@ impl<'a> HtmlLookup<'a> {
             }
         }
         let globs = page.globs.clone();
-        let (shadowed, unavailable, source_complete, omitted_glob) =
-            if page_kind(&item.page) == Some("enum") {
-                (0, 0, 1 | 2 | 4, false)
-            } else {
-                module_items(
-                    docs,
-                    &self.source_context,
-                    directory.strip_prefix(docs).expect("page is inside docs"),
-                )
-                .map(|(module, items)| {
-                    let (source_shadowed, public, complete) =
-                        source_bindings(docs, &self.source_context, &module, &items, name);
-                    let (shadowed, public, complete) = if !globs.is_empty() || through_glob {
-                        (source_shadowed, public, complete)
-                    } else {
-                        (0, 0, 1 | 2 | 4)
-                    };
-                    // Explicit source bindings take precedence over omitted globs.
-                    let omitted = omitted_source_glob_may_bind(
-                        docs,
-                        &self.source_context,
-                        &module,
-                        &items,
-                        name,
-                        namespaces & !source_shadowed,
-                    );
-                    (shadowed, public, complete, omitted)
-                })
-                .unwrap_or((
-                    0,
-                    0,
-                    if globs.is_empty() && !through_glob {
-                        1 | 2 | 4
-                    } else {
-                        0
-                    },
-                    false,
-                ))
-            };
         let mut bindings = Vec::new();
         for candidate in candidates {
             let candidate = self.follow_redirect(&candidate)?;
@@ -2949,6 +3040,56 @@ impl<'a> HtmlLookup<'a> {
                 bindings.push((candidate, namespaces));
             }
         }
+        let follows_globs = through_glob || !globs.is_empty();
+        let visible = bindings
+            .iter()
+            .fold(0, |all, (_, namespaces)| all | namespaces);
+        let relevant = if follows_globs {
+            namespaces
+        } else {
+            namespaces & visible
+        };
+        let mut source = (0, 0, if follows_globs { 0 } else { 1 | 2 | 4 }, 0);
+        if page_kind(&item.page) == Some("enum") {
+            source.2 = 1 | 2 | 4;
+        } else if relevant != 0
+            && let Some((module, items)) = module_items(
+                docs,
+                &self.source_context,
+                directory.strip_prefix(docs).expect("page is inside docs"),
+            )
+        {
+            if follows_globs {
+                let (shadowed, public, complete) =
+                    source_bindings(docs, &self.source_context, &module, &items, name, relevant);
+                let omitted = omitted_source_glob_namespaces(
+                    docs,
+                    &self.source_context,
+                    &module,
+                    &items,
+                    name,
+                    relevant & !shadowed,
+                );
+                source = (shadowed, public, complete, omitted);
+            } else {
+                // With no HTML glob to follow, an omitted glob can affect only a
+                // visible binding. Inlined re-exports may still come from globs.
+                let omitted = omitted_source_glob_namespaces(
+                    docs,
+                    &self.source_context,
+                    &module,
+                    &items,
+                    name,
+                    relevant,
+                );
+                if omitted != 0 {
+                    let (shadowed, _, _) =
+                        source_bindings(docs, &self.source_context, &module, &items, name, omitted);
+                    source.3 = omitted & !shadowed;
+                }
+            }
+        }
+        let (shadowed, unavailable, source_complete, omitted_glob) = source;
         Ok(Bindings {
             explicit: bindings,
             unlinked_named,
@@ -3560,6 +3701,60 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn brace_lookup_reads_only_the_root_source_for_direct_functions() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let docs = dir.path();
+        let crate_dir = docs.join("fixture");
+        fs::create_dir(&crate_dir).unwrap();
+        let functions = (0..6)
+            .map(|index| format!("function{index}"))
+            .collect::<Vec<_>>();
+        let mut source = String::new();
+        let mut links = String::new();
+        for name in &functions {
+            source.push_str(&format!("pub fn {name}() {{}}\n"));
+            links.push_str(&format!(r#"<dt><a href="fn.{name}.html">{name}</a></dt>"#));
+            fs::write(crate_dir.join(format!("fn.{name}.html")), "<main></main>").unwrap();
+        }
+        write_source(docs, "pub fn child() {}");
+        fs::rename(
+            docs.join("src/source.rs.html"),
+            docs.join("src/child.rs.html"),
+        )
+        .unwrap();
+        for index in 0..60 {
+            let module = crate_dir.join(format!("module{index}"));
+            fs::create_dir(&module).unwrap();
+            source.push_str(&format!("pub mod module{index};\n"));
+            fs::write(
+                module.join("index.html"),
+                format!(
+                    r#"<main><section id="main-content">{}</section></main>"#,
+                    source_header("../../src/child.rs.html")
+                ),
+            )
+            .unwrap();
+        }
+        write_source(docs, &source);
+        fs::write(crate_dir.join("index.html"), format!(
+            r#"<main><section id="main-content">{}<dl class="item-table">{links}</dl></section></main>"#,
+            source_header("../src/source.rs.html")
+        )).unwrap();
+        let context = SourceContext::default();
+        let mut lookup = HtmlLookup::new(docs, &[], &context);
+        let imports =
+            crate::imports::parse_use_lines(&format!("use fixture::{{{}}};", functions.join(", ")))
+                .unwrap();
+        for (name, import) in functions.iter().zip(imports) {
+            assert_eq!(
+                lookup.find_page("fixture", &import).unwrap(),
+                crate_dir.join(format!("fn.{name}.html"))
+            );
+        }
+        assert_eq!(lookup.source_context.cache.borrow().module_reads, 1);
     }
 
     #[test]

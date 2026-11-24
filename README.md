@@ -60,6 +60,10 @@ and effective target. Dev features join normal documentation with `--include-dev
 build features stay separate under resolvers 2 and 3. Build documentation uses
 the compiler host. Build-only dependencies outside the workspace are supported.
 
+When a package contains both a proc-macro library and a binary, use
+`--consumer lib` for the library's host dependencies or `--consumer bin` for
+the binary's target dependencies.
+
 ## How it works
 
 The normal pipeline is:
