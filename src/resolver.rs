@@ -422,8 +422,14 @@ pub(crate) fn library_target(package: &Package) -> Result<&Target, String> {
 }
 
 pub(crate) fn is_library_target(target: &Target) -> bool {
-    let linkable = |kind: &String| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro");
-    target.kind.iter().any(linkable) && target.crate_types.iter().any(linkable)
+    use cargo_metadata::CrateType;
+    (target.is_lib() || target.is_rlib() || target.is_dylib() || target.is_proc_macro())
+        && target.crate_types.iter().any(|kind| {
+            matches!(
+                kind,
+                CrateType::Lib | CrateType::RLib | CrateType::DyLib | CrateType::ProcMacro
+            )
+        })
 }
 
 pub(crate) fn package_spec(package: &Package) -> String {

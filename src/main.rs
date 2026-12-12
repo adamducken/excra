@@ -46,7 +46,13 @@ fn run() -> Result<(), String> {
         true,
     )?;
     let selected = select_package(&base, &manifest, args.package.as_deref())?;
-    let metadata_features = package_features(selected, &args.feature_selection);
+    // Resolver 1 treats package/feature as a dependency feature. The
+    // selected manifest already scopes unqualified features to this member.
+    let metadata_features = if rustdoc_html::resolver_version(&base)? == "1" {
+        args.feature_selection.clone()
+    } else {
+        package_features(selected, &args.feature_selection)
+    };
     let metadata = metadata_for(
         selected.manifest_path.as_std_path(),
         &manifest,
@@ -55,14 +61,8 @@ fn run() -> Result<(), String> {
         false,
     )?;
     let root = select_package(&metadata, &manifest, args.package.as_deref())?;
-    let proc_macro = root
-        .targets
-        .iter()
-        .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"));
-    let has_binary = root
-        .targets
-        .iter()
-        .any(|target| target.kind.iter().any(|kind| kind == "bin"));
+    let proc_macro = root.targets.iter().any(|target| target.is_proc_macro());
+    let has_binary = root.targets.iter().any(|target| target.is_bin());
     let mixed = proc_macro && has_binary;
     if mixed && args.consumer.is_none() {
         return Err("selected package contains a proc-macro library and a binary; pass --consumer lib or --consumer bin".into());

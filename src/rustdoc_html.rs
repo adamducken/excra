@@ -9,7 +9,7 @@ use html_to_markdown_rs::{
     CodeBlockStyle, ConversionOptions, HeadingStyle, WhitespaceMode, convert,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Write};
@@ -73,10 +73,15 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v6").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v7").hash(&mut identity);
     rustc_version.hash(&mut identity);
     let rustdoc = crate::compiler::rustdoc_executable(manifest, &configuration);
     rustdoc.hash(&mut identity);
+    // A wrapper can change the API while forwarding the same version string.
+    if let Some(path) = rustdoc_path(manifest, Path::new(&rustdoc)) {
+        path.hash(&mut identity);
+        fs::read(&path).ok().hash(&mut identity);
+    }
     let rustdoc_version = Command::new(&rustdoc)
         .current_dir(manifest.parent().expect("manifest has a parent"))
         .arg("-vV")
@@ -126,16 +131,19 @@ pub(crate) fn generate(
         .collect::<Vec<_>>();
     target_flags.sort();
     target_flags.hash(&mut identity);
-    let rustdoc_directory = package
-        .manifest_path
-        .parent()
-        .expect("manifest has a parent");
-    hash_rustdoc_response_files(
-        rustdoc_directory.as_std_path(),
-        &configuration,
-        &target_flags,
-        &mut identity,
+    let units = graph.closure((package.id.clone(), host_context))?;
+    let directories = std::iter::once(manifest.parent().expect("manifest has a parent")).chain(
+        units.iter().filter_map(|unit| {
+            metadata
+                .packages
+                .iter()
+                .find(|p| p.id == unit.package)?
+                .manifest_path
+                .parent()
+                .map(|dir| dir.as_std_path())
+        }),
     );
+    hash_response_files(directories, &configuration, &target_flags, &mut identity);
     lock.hash(&mut identity);
     configuration.hash(&mut identity);
     compiler.hash(&mut identity);
@@ -208,7 +216,6 @@ pub(crate) fn generate(
         false,
         &compiler,
     )?;
-    let units = graph.closure((package.id.clone(), host_context))?;
     let expected = units
         .iter()
         .map(|unit| {
@@ -221,11 +228,7 @@ pub(crate) fn generate(
             )
         })
         .collect::<HashSet<_>>();
-    let proc_macro = dependency
-        .target
-        .kind
-        .iter()
-        .any(|kind| kind == "proc-macro");
+    let proc_macro = dependency.target.is_proc_macro();
     let actual = generated_graph
         .closure((documented.id.clone(), proc_macro))?
         .into_iter()
@@ -356,37 +359,66 @@ pub(crate) fn generate(
     })
 }
 
-fn hash_rustdoc_response_files(
-    directory: &Path,
+fn rustdoc_path(manifest: &Path, executable: &Path) -> Option<PathBuf> {
+    let cwd = manifest.parent()?;
+    if executable.components().count() > 1 {
+        return Some(cwd.join(executable));
+    }
+    let mut name = executable.to_path_buf();
+    if cfg!(windows) && name.extension().is_none() {
+        name.set_extension("exe");
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| cwd.join(dir).join(&name))
+        .find(|path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            path.is_file()
+        })
+}
+
+fn hash_response_files<'a>(
+    directories: impl Iterator<Item = &'a Path> + Clone,
     configuration: &[(PathBuf, String)],
     target_flags: &[(std::ffi::OsString, std::ffi::OsString)],
     identity: &mut impl Hasher,
 ) {
-    let mut hash_argument = |flag: &str| {
+    // Cargo probes the compiler from the project directory and compiles
+    // dependencies from their package directories. Read absolute files once.
+    let mut paths = BTreeSet::new();
+    let mut collect_argument = |flag: &str| {
         if let Some(file) = flag.strip_prefix('@') {
-            let path = directory.join(file);
-            fs::read(path).ok().hash(identity);
-            if let Some(file) = file.strip_prefix("shell:") {
-                fs::read(directory.join(file)).ok().hash(identity);
+            for file in std::iter::once(file).chain(file.strip_prefix("shell:")) {
+                if Path::new(file).is_absolute() {
+                    paths.insert(PathBuf::from(file));
+                } else {
+                    paths.extend(directories.clone().map(|dir| dir.join(file)));
+                }
             }
         }
     };
     for (name, separator) in [
+        ("CARGO_ENCODED_RUSTFLAGS", '\x1f'),
+        ("RUSTFLAGS", ' '),
+        ("CARGO_BUILD_RUSTFLAGS", ' '),
         ("CARGO_ENCODED_RUSTDOCFLAGS", '\x1f'),
         ("RUSTDOCFLAGS", ' '),
         ("CARGO_BUILD_RUSTDOCFLAGS", ' '),
     ] {
         if let Ok(flags) = std::env::var(name) {
-            flags.split(separator).for_each(&mut hash_argument);
+            flags.split(separator).for_each(&mut collect_argument);
         }
     }
-    for (name, flags) in target_flags {
-        if name.to_string_lossy().ends_with("_RUSTDOCFLAGS") {
-            flags
-                .to_string_lossy()
-                .split(' ')
-                .for_each(&mut hash_argument);
-        }
+    for (_, flags) in target_flags {
+        flags
+            .to_string_lossy()
+            .split(' ')
+            .for_each(&mut collect_argument);
     }
     for (_, contents) in configuration {
         let Ok(table) = contents.parse::<toml::Table>() else {
@@ -400,17 +432,22 @@ fn hash_rustdoc_response_files(
             .flat_map(|table| table.values());
         for flags in build
             .chain(targets)
-            .filter_map(|table| table.get("rustdocflags"))
+            .flat_map(|table| [table.get("rustflags"), table.get("rustdocflags")])
+            .flatten()
         {
             if let Some(flags) = flags.as_str() {
-                flags.split(' ').for_each(&mut hash_argument);
+                flags.split(' ').for_each(&mut collect_argument);
             } else if let Some(flags) = flags.as_array() {
                 flags
                     .iter()
                     .filter_map(toml::Value::as_str)
-                    .for_each(&mut hash_argument);
+                    .for_each(&mut collect_argument);
             }
         }
+    }
+    for path in paths {
+        path.hash(identity);
+        fs::read(path).ok().hash(identity);
     }
 }
 
@@ -789,7 +826,7 @@ impl SourceContext {
         let custom = package
             .targets
             .iter()
-            .any(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+            .any(|target| target.is_custom_build())
             || std::env::vars_os().any(|(name, value)| {
                 if value.is_empty() {
                     return false;
@@ -836,12 +873,16 @@ impl SourceContext {
         let cfg = if custom {
             None
         } else {
-            cfg.push(Cfg::Name("doc".into()));
-            cfg.extend(
-                features
-                    .iter()
-                    .map(|feature| Cfg::KeyPair("feature".into(), feature.clone())),
-            );
+            cfg.push("doc".parse().unwrap());
+            cfg.extend(features.iter().map(|feature| {
+                Cfg::KeyPair(
+                    cargo_platform::Ident {
+                        name: "feature".into(),
+                        raw: false,
+                    },
+                    feature.clone(),
+                )
+            }));
             Some(cfg)
         };
         Self {
@@ -854,13 +895,13 @@ impl SourceContext {
 
     fn matches(&self, expression: &CfgExpr) -> Option<bool> {
         match expression {
-            CfgExpr::Value(Cfg::Name(name)) if name == "true" => Some(true),
-            CfgExpr::Value(Cfg::Name(name)) if name == "false" => Some(false),
+            CfgExpr::True => Some(true),
+            CfgExpr::False => Some(false),
             CfgExpr::Value(value) => {
                 let name = match value {
                     Cfg::Name(name) | Cfg::KeyPair(name, _) => name,
                 };
-                modeled_cfg(name)
+                modeled_cfg(name.as_str())
                     .then(|| self.cfg.as_ref().map(|cfg| cfg.contains(value)))
                     .flatten()
             }
@@ -1643,6 +1684,36 @@ fn local_source_namespaces(
     Some(namespaces)
 }
 
+fn contains_glob(tree: &syn::UseTree) -> bool {
+    match tree {
+        syn::UseTree::Glob(_) => true,
+        syn::UseTree::Path(path) => contains_glob(&path.tree),
+        syn::UseTree::Group(group) => group.items.iter().any(contains_glob),
+        _ => false,
+    }
+}
+
+fn documented(visibility: &syn::Visibility, attrs: &[syn::Attribute]) -> bool {
+    matches!(visibility, syn::Visibility::Public(_))
+        && !attrs.iter().any(|attr| {
+            attr.path().is_ident("doc")
+                && attr
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .is_ok_and(|args| args.iter().any(|meta| meta.path().is_ident("hidden")))
+        })
+}
+
+#[derive(Default)]
+struct SourceBindings {
+    shadowed: u8,
+    public: u8,
+    complete: u8,
+    undocumented: u8,
+    glob_count: usize,
+}
+
 // Source bindings still shadow globs when rustdoc omits their pages. Imports
 // whose target namespaces cannot be proved conservatively block all three.
 fn source_bindings(
@@ -1652,25 +1723,28 @@ fn source_bindings(
     items: &[syn::Item],
     name: &str,
     namespaces: u8,
-) -> (u8, u8, u8) {
-    let mut shadowed = 0;
-    let mut public = 0;
+) -> SourceBindings {
+    let mut source = SourceBindings::default();
     let mut uncertain_imports = 0;
     for item in items {
-        if !item_attributes(item).is_some_and(plain_attributes) {
+        let Some(attrs) = item_attributes(item).filter(|attrs| plain_attributes(attrs)) else {
             continue;
-        }
+        };
         if let syn::Item::ForeignMod(block) = item {
             for item in &block.items {
-                if !foreign_attributes(item).is_some_and(plain_attributes) {
+                let Some(attrs) = foreign_attributes(item).filter(|attrs| plain_attributes(attrs))
+                else {
                     continue;
-                }
+                };
                 if let Some((ident, namespaces, visibility)) = foreign_binding(item)
                     && identifier_key(&ident.to_string()) == name
                 {
-                    shadowed |= namespaces;
+                    if !documented(visibility, attrs) {
+                        source.undocumented |= namespaces;
+                    }
+                    source.shadowed |= namespaces;
                     if matches!(visibility, syn::Visibility::Public(_)) {
-                        public |= namespaces;
+                        source.public |= namespaces;
                     }
                 }
             }
@@ -1679,7 +1753,23 @@ fn source_bindings(
         if let syn::Item::Use(item) = item {
             let mut targets = Vec::new();
             reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
-            for (_, path) in targets.into_iter().filter(|(glob, _)| !glob) {
+            let visible = documented(&item.vis, &item.attrs);
+            for (kind, path) in targets {
+                if kind == ImportKind::Glob {
+                    source.glob_count += usize::from(visible);
+                    continue;
+                }
+                if kind == ImportKind::SelfOnly {
+                    // A grouped self binding imports only the type namespace.
+                    source.shadowed |= 1;
+                    if matches!(item.vis, syn::Visibility::Public(_)) {
+                        source.public |= 1;
+                    }
+                    if !visible {
+                        source.undocumented |= 1;
+                    }
+                    continue;
+                }
                 let known_namespaces = source_import_namespaces(
                     docs,
                     context,
@@ -1689,9 +1779,12 @@ fn source_bindings(
                     false,
                 );
                 let namespaces = known_namespaces.unwrap_or(1 | 2 | 4);
-                shadowed |= namespaces;
+                if !visible {
+                    source.undocumented |= namespaces;
+                }
+                source.shadowed |= namespaces;
                 if matches!(item.vis, syn::Visibility::Public(_)) {
-                    public |= source_import_namespaces(
+                    source.public |= source_import_namespaces(
                         docs,
                         context,
                         module,
@@ -1711,9 +1804,12 @@ fn source_bindings(
             continue;
         };
         if identifier_key(&ident.to_string()) == name {
-            shadowed |= namespaces;
+            if !documented(visibility, attrs) {
+                source.undocumented |= namespaces;
+            }
+            source.shadowed |= namespaces;
             if matches!(visibility, syn::Visibility::Public(_)) {
-                public |= if let syn::Item::Struct(item) = item {
+                source.public |= if let syn::Item::Struct(item) = item {
                     struct_namespaces(item, context, module, None)
                 } else {
                     namespaces
@@ -1729,14 +1825,15 @@ fn source_bindings(
     if namespaces & 4 != 0 && module.components().count() == 1 {
         let macros = exported_macros(docs, context, module, items, name);
         if macros.found {
-            shadowed |= 4;
-            public |= 4;
+            source.shadowed |= 4;
+            source.public |= 4;
         }
         if !macros.complete {
             complete &= !4;
         }
     }
-    (shadowed, public, complete & !uncertain_imports)
+    source.complete = complete & !uncertain_imports;
+    source
 }
 
 fn omitted_source_glob_namespaces(
@@ -1755,26 +1852,13 @@ fn omitted_source_glob_namespaces(
                 let syn::Item::Use(item) = item else {
                     return false;
                 };
-                if matches!(item.vis, syn::Visibility::Public(_))
-                    && !item.attrs.iter().any(|attr| {
-                        attr.path().is_ident("doc")
-                && attr
-                    .parse_args_with(
-                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                    )
-                    .is_ok_and(|args| {
-                        args.iter().any(
-                            |meta| matches!(meta, syn::Meta::Path(path) if path.is_ident("hidden")),
-                        )
-                    })
-                    })
-                {
+                if documented(&item.vis, &item.attrs) {
                     return false;
                 }
                 let mut targets = Vec::new();
                 reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
-                targets.into_iter().any(|(glob, mut path)| {
-                    if !glob {
+                targets.into_iter().any(|(kind, mut path)| {
+                    if kind != ImportKind::Glob {
                         return false;
                     }
                     path.pop();
@@ -1839,14 +1923,20 @@ fn declared_reexport(
         {
             let mut origins = Vec::new();
             reexport_targets(&item.tree, &mut Vec::new(), name, &mut origins);
-            targets.extend(origins.into_iter().map(|(glob, path)| {
-                (
-                    glob,
-                    item.leading_colon.is_some(),
-                    path,
-                    plain_attributes(&item.attrs) && context.enabled(&item.attrs) == Some(true),
-                )
-            }));
+            targets.extend(
+                origins
+                    .into_iter()
+                    .filter(|(import, _)| import.namespaces() & kind_namespace(kind) != 0)
+                    .map(|(import, path)| {
+                        (
+                            import == ImportKind::Glob,
+                            item.leading_colon.is_some(),
+                            path,
+                            plain_attributes(&item.attrs)
+                                && context.enabled(&item.attrs) == Some(true),
+                        )
+                    }),
+            );
         }
     }
     targets.sort_by_key(|(glob, _, _, _)| *glob);
@@ -2078,8 +2168,11 @@ fn resolve_source_path_uncached(
             if let syn::Item::Use(item) = item {
                 let mut targets = Vec::new();
                 reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
-                for (glob, target) in targets {
-                    if glob {
+                for (kind, target) in targets {
+                    if kind.namespaces() & requested == 0 {
+                        continue;
+                    }
+                    if kind == ImportKind::Glob {
                         globs.push((item, target));
                     } else {
                         if !plain_attributes(&item.attrs)
@@ -2314,11 +2407,15 @@ fn source_glob_bindings_uncached(
             };
             let mut targets = Vec::new();
             reexport_targets(&item.tree, &mut Vec::new(), name, &mut targets);
-            for (glob, path) in targets {
-                if glob {
+            for (kind, path) in targets {
+                if kind == ImportKind::Glob {
                     if matches!(item.vis, syn::Visibility::Public(_)) {
                         globs.push((item.leading_colon.is_some(), path));
                     }
+                    continue;
+                }
+                let namespaces = namespaces & kind.namespaces();
+                if namespaces == 0 {
                     continue;
                 }
                 let target = resolve_source_path(
@@ -2391,11 +2488,24 @@ fn scope_shadows_external(items: &[syn::Item], name: &str, namespaces: u8) -> bo
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportKind {
+    Named,
+    SelfOnly,
+    Glob,
+}
+
+impl ImportKind {
+    fn namespaces(self) -> u8 {
+        if self == Self::SelfOnly { 1 } else { 1 | 2 | 4 }
+    }
+}
+
 fn reexport_targets(
     tree: &syn::UseTree,
     prefix: &mut Vec<String>,
     name: &str,
-    targets: &mut Vec<(bool, Vec<String>)>,
+    targets: &mut Vec<(ImportKind, Vec<String>)>,
 ) {
     match tree {
         syn::UseTree::Path(path) => {
@@ -2408,29 +2518,29 @@ fn reexport_targets(
                 reexport_targets(tree, prefix, name, targets);
             }
         }
-        syn::UseTree::Name(item) => {
-            let ident = item.ident.to_string();
-            let ident = identifier_key(&ident);
-            if ident == name || (ident == "self" && prefix.last().is_some_and(|part| part == name))
-            {
-                let mut path = prefix.clone();
-                if ident != "self" {
-                    path.push(ident.to_string());
-                }
-                targets.push((false, path));
+        syn::UseTree::Name(item) if item.ident == "self" => {
+            if prefix.last().is_some_and(|part| part == name) {
+                targets.push((ImportKind::SelfOnly, prefix.clone()));
             }
+        }
+        syn::UseTree::Name(item) if identifier_key(&item.ident.to_string()) == name => {
+            let mut path = prefix.clone();
+            path.push(name.to_string());
+            targets.push((ImportKind::Named, path));
         }
         syn::UseTree::Rename(item) if identifier_key(&item.rename.to_string()) == name => {
             let mut path = prefix.clone();
-            if item.ident != "self" {
+            if item.ident == "self" {
+                targets.push((ImportKind::SelfOnly, path));
+            } else {
                 path.push(identifier_key(&item.ident.to_string()).into_owned());
+                targets.push((ImportKind::Named, path));
             }
-            targets.push((false, path));
         }
         syn::UseTree::Glob(_) => {
             let mut path = prefix.clone();
             path.push(name.to_string());
-            targets.push((true, path));
+            targets.push((ImportKind::Glob, path));
         }
         _ => {}
     }
@@ -2452,10 +2562,17 @@ impl HtmlItem {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Reexport {
+    id: String,
+    href: Option<String>,
+    label: String,
+}
+
 struct ParsedPage {
     html: String,
-    links: HashSet<String>,
-    reexports: Vec<(String, Option<String>)>,
+    links: HashMap<String, usize>,
+    reexports: Vec<Reexport>,
     globs: Vec<Option<String>>,
     variants: HashSet<String>,
     identity_links: Vec<(String, String)>,
@@ -2511,8 +2628,9 @@ struct ExportBindings {
     implementation_header_depth: Option<usize>,
     row_id: Option<String>,
     row_href: Option<String>,
-    links: HashSet<String>,
-    reexports: Vec<(String, Option<String>)>,
+    row_label: String,
+    links: HashMap<String, usize>,
+    reexports: Vec<Reexport>,
     globs: Vec<Option<String>>,
     variants: HashSet<String>,
     identity_links: Vec<(String, String)>,
@@ -2590,6 +2708,7 @@ impl HtmlVisitor for ExportBindings {
         {
             self.row_id = ctx.attributes().get("id").cloned();
             self.row_href = None;
+            self.row_label.clear();
         } else if ctx.tag_name == "section"
             && has_class("variant")
             && self
@@ -2609,11 +2728,14 @@ impl HtmlVisitor for ExportBindings {
         &mut self,
         ctx: &NodeContext<'_>,
         href: &str,
-        _: &str,
+        text: &str,
         _: Option<&str>,
     ) -> VisitResult {
-        if self.table_depth.is_some_and(|depth| ctx.depth > depth + 1) {
-            self.row_href.get_or_insert_with(|| href.to_string());
+        if self.table_depth.is_some_and(|depth| ctx.depth > depth + 1) && self.row_href.is_none() {
+            self.row_href = Some(href.to_string());
+            self.row_label = text.to_string();
+            // Keep the declaration parseable for extern-crate rows without IDs.
+            return VisitResult::Custom(text.to_string());
         }
         VisitResult::Continue
     }
@@ -2621,12 +2743,28 @@ impl HtmlVisitor for ExportBindings {
     fn visit_element_end(&mut self, ctx: &NodeContext<'_>, output: &str) -> VisitResult {
         if ctx.tag_name == "dt" && self.table_depth.is_some_and(|depth| ctx.depth == depth + 1) {
             let href = self.row_href.take();
+            if self.row_label == "self"
+                && href
+                    .as_deref()
+                    .is_some_and(|href| href == "index.html" || href.ends_with("/index.html"))
+                && let Some(alias) = output
+                    .trim()
+                    .trim_matches('`')
+                    .strip_prefix("pub extern crate self as ")
+                    .and_then(|row| row.strip_suffix(';'))
+            {
+                self.row_id = Some(format!("reexport.{}", identifier_key(alias)));
+            }
             if output.contains("::*;") {
                 self.globs.push(href);
             } else if let Some(id) = self.row_id.take().filter(|id| id.starts_with("reexport.")) {
-                self.reexports.push((id, href));
+                self.reexports.push(Reexport {
+                    id,
+                    href,
+                    label: std::mem::take(&mut self.row_label),
+                });
             } else if let Some(href) = href {
-                self.links.insert(href);
+                *self.links.entry(href).or_default() += 1;
             }
         }
         if self.table_depth == Some(ctx.depth) {
@@ -2856,7 +2994,7 @@ impl<'a> HtmlLookup<'a> {
                 unlinked_named: missing_link,
                 omitted_glob: omitted_source_glob,
                 globs,
-                mut shadowed,
+                shadowed,
                 unavailable: omitted_public,
                 source_complete,
             } = match self.bindings(&item, name, namespaces, item != *root) {
@@ -2889,7 +3027,6 @@ impl<'a> HtmlLookup<'a> {
                 ));
             }
             for (item, binding_namespaces) in explicit {
-                shadowed |= binding_namespaces;
                 if binding_namespaces & namespaces != 0 {
                     matched_namespaces |= binding_namespaces & namespaces;
                     uncertain_match |= binding_namespaces & namespaces & uncertain != 0;
@@ -2959,17 +3096,24 @@ impl<'a> HtmlLookup<'a> {
         let directory = item.page.parent().expect("page has a parent");
         let mut candidates = Vec::new();
         let mut unlinked_named = false;
+        let mut repeated_row = false;
         if page_kind(&item.page) == Some("enum") {
             if page.variants.contains(name) {
-                candidates.push(HtmlItem {
-                    page: item.page.clone(),
-                    fragment: Some(format!("variant.{name}")),
-                });
+                candidates.push((
+                    HtmlItem {
+                        page: item.page.clone(),
+                        fragment: Some(format!("variant.{name}")),
+                    },
+                    None,
+                ));
             }
         } else {
             let module = directory.join(name).join("index.html");
-            if module.is_file() && page.links.contains(&format!("{name}/index.html")) {
-                candidates.push(HtmlItem::new(module));
+            if module.is_file()
+                && let Some(&count) = page.links.get(&format!("{name}/index.html"))
+            {
+                repeated_row |= count > 1;
+                candidates.push((HtmlItem::new(module), None));
             }
             for kind in [
                 "struct",
@@ -2991,12 +3135,15 @@ impl<'a> HtmlLookup<'a> {
                 }
                 let file = format!("{kind}.{name}.html");
                 let candidate = directory.join(&file);
-                if candidate.is_file() && page.links.contains(&file) {
-                    candidates.push(HtmlItem::new(candidate));
+                if candidate.is_file()
+                    && let Some(&count) = page.links.get(&file)
+                {
+                    repeated_row |= count > 1;
+                    candidates.push((HtmlItem::new(candidate), None));
                 }
             }
             let reexport_id = format!("reexport.{name}");
-            for (id, href) in &page.reexports {
+            for Reexport { id, href, label } in &page.reexports {
                 if id != &reexport_id
                     && !id
                         .strip_prefix(&format!("{reexport_id}-"))
@@ -3014,13 +3161,51 @@ impl<'a> HtmlLookup<'a> {
                 if type_only && kind.is_some_and(|kind| !type_kind(kind)) {
                     continue;
                 }
-                candidates.push(local_link(docs, directory, href)?);
+                candidates.push((local_link(docs, directory, href)?, Some(label.clone())));
             }
         }
         let globs = page.globs.clone();
         let mut bindings = Vec::new();
-        for candidate in candidates {
-            let candidate = self.follow_redirect(&candidate)?;
+        let mut ordinary_bindings = 0;
+        for (candidate, label) in candidates {
+            let mut candidate = self.follow_redirect(&candidate)?;
+            // Older rustdoc links a re-exported variant to the bare enum
+            // page. The anchor names the original item even after a rename.
+            if let Some(label) = &label
+                && candidate.kind() == Some("enum")
+            {
+                let label = identifier_key(label);
+                let is_variant = self
+                    .page(&candidate.page)?
+                    .variants
+                    .contains(label.as_ref());
+                let enum_name = candidate
+                    .page
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.strip_prefix("enum."));
+                if is_variant && enum_name != Some(&label) {
+                    candidate.fragment = Some(format!("variant.{label}"));
+                } else if type_only && (is_variant || enum_name != Some(&label)) {
+                    // A chain of aliases or a variant named like its enum is
+                    // ambiguous from the anchor alone. Require a proven parent.
+                    let parent = resolve_source_path(
+                        docs,
+                        &self.source_context,
+                        directory.strip_prefix(docs).expect("page is inside docs"),
+                        false,
+                        vec![name.into()],
+                        1,
+                        &mut HashSet::new(),
+                    );
+                    if !matches!(parent, Some(SourcePath::Local(path)) if path.last().map(String::as_str) == enum_name)
+                    {
+                        return Err(format!(
+                            "item '{name}' has no rustdoc HTML page for child traversal"
+                        ));
+                    }
+                }
+            }
             if !type_only || candidate.kind().is_some_and(type_kind) {
                 let mut namespaces = if matches!(candidate.kind(), Some("struct" | "variant")) {
                     item_namespaces(&candidate, &self.page(&candidate.page)?.html)?
@@ -3037,6 +3222,7 @@ impl<'a> HtmlLookup<'a> {
                 {
                     namespaces = source;
                 }
+                ordinary_bindings += usize::from(label.is_none());
                 bindings.push((candidate, namespaces));
             }
         }
@@ -3049,55 +3235,96 @@ impl<'a> HtmlLookup<'a> {
         } else {
             namespaces & visible
         };
-        let mut source = (0, 0, if follows_globs { 0 } else { 1 | 2 | 4 }, 0);
+        let mut source = SourceBindings::default();
+        let mut omitted_glob = 0;
+        let mut inline_glob = 0;
         if page_kind(&item.page) == Some("enum") {
-            source.2 = 1 | 2 | 4;
+            source.complete = 1 | 2 | 4;
         } else if relevant != 0
             && let Some((module, items)) = module_items(
                 docs,
                 &self.source_context,
                 directory.strip_prefix(docs).expect("page is inside docs"),
             )
+            && (follows_globs
+                || items.iter().any(
+                    |item| matches!(item, syn::Item::Use(import) if contains_glob(&import.tree)),
+                ))
         {
-            if follows_globs {
-                let (shadowed, public, complete) =
-                    source_bindings(docs, &self.source_context, &module, &items, name, relevant);
-                let omitted = omitted_source_glob_namespaces(
-                    docs,
-                    &self.source_context,
-                    &module,
-                    &items,
-                    name,
-                    relevant & !shadowed,
-                );
-                source = (shadowed, public, complete, omitted);
-            } else {
-                // With no HTML glob to follow, an omitted glob can affect only a
-                // visible binding. Inlined re-exports may still come from globs.
-                let omitted = omitted_source_glob_namespaces(
-                    docs,
-                    &self.source_context,
-                    &module,
-                    &items,
-                    name,
-                    relevant,
-                );
-                if omitted != 0 {
-                    let (shadowed, _, _) =
-                        source_bindings(docs, &self.source_context, &module, &items, name, omitted);
-                    source.3 = omitted & !shadowed;
+            source = source_bindings(docs, &self.source_context, &module, &items, name, relevant);
+            if source.glob_count > globs.len() {
+                // Rustdoc lists inlined glob items as ordinary rows, even when
+                // a private declaration or a named re-export takes precedence.
+                let (ordinary, named) = bindings.split_at_mut(ordinary_bindings);
+                let masked = named
+                    .iter()
+                    .fold(source.undocumented, |mask, (_, ns)| mask | ns);
+                for (_, ns) in ordinary.iter_mut() {
+                    *ns &= !masked;
+                    inline_glob |= *ns & !source.shadowed;
+                }
+                // When the winning named import was also inlined, its local
+                // page may have been overwritten. Use the original page.
+                if repeated_row
+                    && let [(candidate, ns)] = ordinary
+                    && *ns & source.shadowed != 0
+                    && let Some(ItemIdentity::Page(origin)) = declared_reexport(
+                        docs,
+                        self.external_crates,
+                        &self.source_context,
+                        candidate,
+                    )
+                {
+                    *candidate = self.follow_redirect(&origin)?;
+                    repeated_row = false;
+                }
+                // Rustdoc may collapse two definitions onto one filename or
+                // omit the inlined row altogether, depending on import order.
+                let remaining = relevant & !source.shadowed;
+                if source.glob_count > 1
+                    && remaining != 0
+                    && let Some(origins) = source_glob_bindings(
+                        docs,
+                        &self.source_context,
+                        &module,
+                        &module,
+                        name,
+                        remaining,
+                        &mut HashSet::new(),
+                    )
+                {
+                    if origins.len() > 1 {
+                        return Err(format!(
+                            "ambiguous rustdoc HTML matches for '{name}' from distinct glob definitions"
+                        ));
+                    }
+                    if origins.len() == 1 && inline_glob != 0 {
+                        repeated_row = false;
+                    }
                 }
             }
+            omitted_glob = omitted_source_glob_namespaces(
+                docs,
+                &self.source_context,
+                &module,
+                &items,
+                name,
+                relevant & !source.shadowed,
+            );
         }
-        let (shadowed, unavailable, source_complete, omitted_glob) = source;
+        if repeated_row {
+            return Err(format!(
+                "ambiguous rustdoc HTML matches for '{name}': multiple definitions share a page"
+            ));
+        }
         Ok(Bindings {
             explicit: bindings,
             unlinked_named,
             omitted_glob,
             globs,
-            shadowed,
-            unavailable,
-            source_complete,
+            shadowed: (source.shadowed & relevant) | (visible & !inline_glob),
+            unavailable: source.public,
+            source_complete: source.complete,
         })
     }
 }
@@ -3280,6 +3507,7 @@ fn markdown_content(page: &Path) -> Result<String, String> {
         .and_then(|(_, main)| main.rsplit_once("</main>").map(|(content, _)| content))
         .ok_or_else(|| format!("{} has no rustdoc main content", page.display()))?;
     let options = ConversionOptions {
+        whitespace_mode: WhitespaceMode::Strict,
         heading_style: HeadingStyle::Atx,
         code_block_style: CodeBlockStyle::Backticks,
         code_language: "rust".into(),
@@ -3365,6 +3593,9 @@ impl HtmlVisitor for CodeLinks {
             self.depth += 1;
         }
         if self.depth > 0 && ctx.tag_name == "a" {
+            if ctx.attributes().contains_key("data-notable-ty") {
+                return VisitResult::Skip;
+            }
             self.link_text = Some(String::new());
         }
         VisitResult::Continue
@@ -3619,13 +3850,17 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        assert_eq!(page.links, HashSet::from(["struct.Real.html".to_string()]));
+        assert_eq!(
+            page.links,
+            HashMap::from([("struct.Real.html".to_string(), 1)])
+        );
         assert_eq!(
             page.reexports,
-            [(
-                "reexport.Alias".to_string(),
-                Some("struct.Other.html".to_string())
-            )]
+            [Reexport {
+                id: "reexport.Alias".to_string(),
+                href: Some("struct.Other.html".to_string()),
+                label: "Other".to_string()
+            }]
         );
         assert_eq!(page.globs, [Some("exports/index.html".to_string())]);
         assert_eq!(page.variants, HashSet::from(["Present".to_string()]));
@@ -3854,10 +4089,10 @@ mod tests {
     fn conditional_source_selection_preserves_unknown_predicates() {
         let context = SourceContext {
             cfg: Some(vec![
-                Cfg::Name("doc".into()),
-                Cfg::Name("unix".into()),
-                Cfg::KeyPair("feature".into(), "enabled".into()),
-                Cfg::KeyPair("target_os".into(), "linux".into()),
+                "doc".parse().unwrap(),
+                "unix".parse().unwrap(),
+                r#"feature="enabled""#.parse().unwrap(),
+                r#"target_os="linux""#.parse().unwrap(),
             ]),
             ..SourceContext::default()
         };

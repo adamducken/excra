@@ -2,7 +2,7 @@ use crate::cli::FeatureSelection;
 use crate::compiler::Context;
 use crate::resolver::package_spec;
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
-use cargo_platform::{Cfg, CfgExpr, Platform};
+use cargo_platform::{Cfg, Platform};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,23 +65,7 @@ pub(crate) struct TargetPlatform {
 
 impl TargetPlatform {
     pub(crate) fn matches(&self, platform: Option<&Platform>) -> bool {
-        match platform {
-            None => true,
-            Some(Platform::Name(name)) => name == &self.name,
-            Some(Platform::Cfg(expression)) => matches_cfg(expression, &self.cfg),
-        }
-    }
-}
-
-fn matches_cfg(expression: &CfgExpr, cfg: &[Cfg]) -> bool {
-    match expression {
-        // cargo-platform 0.1 parses boolean literals as bare cfg names.
-        CfgExpr::Value(Cfg::Name(name)) if name == "true" => true,
-        CfgExpr::Value(Cfg::Name(name)) if name == "false" => false,
-        CfgExpr::Value(value) => cfg.contains(value),
-        CfgExpr::Not(inner) => !matches_cfg(inner, cfg),
-        CfgExpr::Any(items) => items.iter().any(|item| matches_cfg(item, cfg)),
-        CfgExpr::All(items) => items.iter().all(|item| matches_cfg(item, cfg)),
+        platform.is_none_or(|platform| platform.matches(&self.name, &self.cfg))
     }
 }
 
@@ -456,7 +440,7 @@ pub(crate) fn binary_features(
         host_alias.push('_');
     }
     let host_dependency = toml::Table::from_iter([
-        ("package".into(), toml::Value::String(root.name.clone())),
+        ("package".into(), toml::Value::String(root.name.to_string())),
         (
             "path".into(),
             toml::Value::String(root.manifest_path.parent().unwrap().to_string()),
@@ -529,8 +513,8 @@ pub(crate) fn binary_features(
             );
         } else if let Some(git) = dependency
             .source
-            .as_deref()
-            .and_then(|source| source.strip_prefix("git+"))
+            .as_ref()
+            .and_then(|source| source.repr.strip_prefix("git+"))
         {
             let (url, parameters) = crate::rustdoc_html::git_location(git)?;
             spec.insert("git".into(), toml::Value::String(url));
@@ -548,7 +532,26 @@ pub(crate) fn binary_features(
         {
             let features = forwarded
                 .iter()
-                .filter(|(name, _)| *name == alias)
+                .filter(|(name, feature)| {
+                    if *name == alias {
+                        return true;
+                    }
+                    // Weak forwarding must not create a host edge. Metadata may
+                    // list an inactive optional dependency, so check Cargo's tree.
+                    name.strip_suffix('?') == Some(alias.as_str())
+                        && library.units[&library.root]
+                            .dependencies
+                            .iter()
+                            .any(|(kind, key)| {
+                                *kind == DependencyKind::Normal
+                                    && library.units[key].features.iter().any(|f| f == feature)
+                                    && metadata.packages.iter().any(|package| {
+                                        package.id == key.0
+                                            && package.name == dependency.name
+                                            && dependency.req.matches(&package.version)
+                                    })
+                            })
+                })
                 .map(|(_, feature)| toml::Value::String((*feature).into()))
                 .collect::<Vec<_>>();
             if !features.is_empty() {
@@ -814,10 +817,7 @@ fn parse_tree(output: &str, labels: &HashMap<String, &Package>) -> Result<Featur
         let host = (kind != DependencyKind::Development
             && stack.last().is_some_and(|(_, host)| *host))
             || kind == DependencyKind::Build
-            || package
-                .targets
-                .iter()
-                .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"));
+            || package.targets.iter().any(|target| target.is_proc_macro());
         let key = (package.id.clone(), host);
         // Cargo can deduplicate a proc-macro root's normal/dev subtree even
         // across host/target units. Replay its edges in the consuming context.
@@ -866,11 +866,7 @@ fn parse_tree(output: &str, labels: &HashMap<String, &Package>) -> Result<Featur
         for (kind, child) in &mut unit.dependencies {
             let source_child = child.clone();
             let proc_macro = labels.values().any(|package| {
-                package.id == child.0
-                    && package
-                        .targets
-                        .iter()
-                        .any(|target| target.kind.iter().any(|kind| kind == "proc-macro"))
+                package.id == child.0 && package.targets.iter().any(|target| target.is_proc_macro())
             });
             child.1 = (unit.host && *kind != DependencyKind::Development)
                 || *kind == DependencyKind::Build

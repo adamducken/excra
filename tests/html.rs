@@ -334,6 +334,8 @@ fn documentation_html_cannot_introduce_reexports_globs_or_variants() {
 //! <dl><dt id="reexport.Ghost"><a href="struct.Real.html">Real</a></dt></dl>
 //! <dl class="item-table reexports"><dt id="reexport.Forged"><code>pub use <a href="struct.Real.html">Real</a> as Forged;</code></dt></dl>
 //! <dl><dt><code>pub use <a href="hidden/index.html">hidden</a>::*;</code></dt></dl>
+//! <dl class="item-table"><dt><code>pub extern crate <a href="index.html">self</a> as fake;</code></dt></dl>
+pub extern crate self as facade;
 pub struct Real;
 pub mod hidden { pub struct Leaked; }
 pub mod exports { pub struct Genuine; }
@@ -349,11 +351,20 @@ pub enum E {
     .unwrap();
     let report = success(query(
         root,
-        "use alias::{Real, Alias, Genuine, E::Present};",
+        "use alias::{Real, Alias, Genuine, E::Present, facade, facade::Real as ViaFacade};",
         &[],
     ));
-    assert_eq!(paths(&report, "source: ").len(), 4);
-    for name in ["Ghost", "Forged", "Leaked", "E::Phantom", "E::Invented"] {
+    let pages = paths(&report, "source: ");
+    assert!(pages[4].ends_with("api/index.html"));
+    assert_eq!(pages[0], pages[5]);
+    for name in [
+        "Ghost",
+        "Forged",
+        "fake",
+        "Leaked",
+        "E::Phantom",
+        "E::Invented",
+    ] {
         fs::write(root.join("app/src/lib.rs"), format!("use alias::{name};")).unwrap();
         let checked = Command::new("cargo")
             .args(["check", "--offline", "--locked", "--package", "app"])
@@ -1906,6 +1917,8 @@ fn signature_links_preserve_pointer_token_boundaries() {
         r#"
 pub struct Item;
 impl Item {
+    pub const TEXT: &str = "a  b";
+    pub fn slice<'a>(_: &'a mut [u8]) -> &'a mut [u8] { todo!() }
     pub fn pointer(&self, value: *const u8) -> *const u8 { value }
     pub fn mut_pointer(&self, value: *mut Item) -> *mut Item { value }
     pub fn generic<T>(&self, value: T) -> T { value }
@@ -1916,6 +1929,16 @@ pub fn pointer(value: *const Item) -> *const Item { value }
     )
     .unwrap();
     let report = success(query(dir.path(), "use alias::{Item, pointer};", &[]));
+    let saved = fs::read_to_string(&paths(&report, "markdown: ")[0]).unwrap();
+    for signature in [
+        r#"`pub const TEXT: &str = "a  b"`"#,
+        "`pub fn slice<'a>(_: &'a mut [u8]) -> &'a mut [u8]`",
+    ] {
+        assert!(
+            report.contains(signature) && saved.contains(signature),
+            "{report}"
+        );
+    }
     for signature in [
         "pub fn pointer(&self, value: *const u8) -> *const u8",
         "pub fn mut_pointer(&self, value: *mut Item) -> *mut Item",
@@ -4078,6 +4101,23 @@ pub mod two { #[doc(no_inline)] pub use super::E::Other as Conflict; }
         assert!(failure(query(dir.path(), &import, &[])).contains("has no rustdoc HTML page"));
     }
     assert!(failure(query(dir.path(), "use alias::Conflict;", &[])).contains("ambiguous"));
+    if Command::new("rustup")
+        .args(["run", "1.90.0", "rustdoc", "-V"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        let legacy = |import: &str| {
+            query_command(dir.path(), import, &[])
+                .env("RUSTUP_TOOLCHAIN", "1.90.0")
+                .output()
+                .unwrap()
+        };
+        success(legacy(valid));
+        for name in ["First", "Alias"] {
+            let error = failure(legacy(&format!("alias::{name}::Other")));
+            assert!(error.contains("has no rustdoc HTML page"), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -4256,6 +4296,8 @@ fn boolean_dependency_predicates_match_cargo() {
     for (predicate, active) in [
         ("true", true),
         ("false", false),
+        ("any(true, r#match)", true),
+        ("all(true, r#match)", false),
         ("all(not(false), any(false, true))", true),
         ("any(not(true), all(true, false))", false),
     ] {
@@ -4511,7 +4553,9 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 alias = { package = "api", path = "../api" }
-inner = { path = "../inner", features = ["extra"] }
+inner = { path = "../inner" }
+[features]
+default = ["inner/extra"]
 [build-dependencies]
 inner = { path = "../inner", features = ["host"] }
 "#,
@@ -4753,7 +4797,7 @@ edition = "2024"
 proc-macro = true
 [dependencies]
 alias = { package = "api", path = "../api", optional = true }
-inner = { path = "../inner" }
+inner = { path = "../inner", optional = true }
 [features]
 default = ["dep:alias"]
 "#,
@@ -4775,7 +4819,7 @@ edition = "2024"
 [features]
 forwarded = []
 "#,
-        "#[cfg(feature = \"forwarded\")] pub struct Forwarded;",
+        "pub const FORWARDED: bool = cfg!(feature = \"forwarded\");",
     );
     let api = root.join("api/Cargo.toml");
     fs::write(
@@ -4786,7 +4830,7 @@ forwarded = []
     .unwrap();
     fs::write(
         root.join("api/build.rs"),
-        "fn main() { let _: Option<inner::Forwarded> = None; }",
+        r#"fn main() { if inner::FORWARDED { println!("cargo:rustc-cfg=forwarded"); } }"#,
     )
     .unwrap();
     fs::write(
@@ -4797,6 +4841,8 @@ forwarded = []
 pub struct Target;
 #[cfg(not(any(target_os = "android", binary_context)))]
 pub struct Host;
+#[cfg(forwarded)] pub struct Forwarded;
+#[cfg(not(forwarded))] pub struct Disabled;
 "#,
     )
     .unwrap();
@@ -4820,6 +4866,15 @@ pub struct Host;
                 .output()
                 .unwrap(),
         );
+    }
+    for (features, expected) in [
+        ("inner?/forwarded", "Disabled"),
+        ("inner,inner?/forwarded", "Forwarded"),
+        ("inner/forwarded", "Forwarded"),
+    ] {
+        let flags = ["--consumer", "bin", "--features", features];
+        let report = success(query(root, &format!("alias::{expected}"), &flags));
+        assert!(report.contains(&format!("pub struct {expected}")));
     }
     let lookup = |item: &str, flags: &[&str]| {
         query_command(
@@ -5214,4 +5269,207 @@ fn concurrent_rustdoc_flag_selections_have_separate_consistent_caches() {
     assert_eq!(first_pages[0], first_pages[1]);
     assert_eq!(second_pages[0], second_pages[1]);
     assert_ne!(first_pages[0], second_pages[0]);
+}
+
+#[test]
+fn explicit_bindings_shadow_inlined_glob_pages() {
+    let dir = project();
+    fs::write(
+        dir.path().join("api/src/lib.rs"),
+        r#"
+pub mod a { pub struct Key(pub u8); }
+pub mod b { pub struct Key(pub u32); }
+pub mod hidden { #[doc(inline)] pub use crate::a::*; #[doc(hidden)] pub use crate::b::Key; }
+pub mod imported { #[doc(inline)] pub use crate::a::*; use crate::b::Key; }
+pub mod local { #[doc(inline)] pub use crate::a::*; struct Key; }
+pub mod visible { #[doc(inline)] pub use crate::a::*; pub use crate::b::Key; }
+pub mod inline { #[doc(inline)] pub use crate::a::*; #[doc(inline)] pub use crate::b::Key; }
+"#,
+    )
+    .unwrap();
+    for scope in ["hidden", "imported", "local"] {
+        let error = failure(query(dir.path(), &format!("alias::{scope}::Key"), &[]));
+        assert!(error.contains("no available rustdoc HTML page"), "{error}");
+    }
+    let report = success(query(
+        dir.path(),
+        "alias::{visible::Key, inline::Key as Other}",
+        &[],
+    ));
+    assert_eq!(
+        report.matches("pub struct Key(pub u32)").count(),
+        2,
+        "{report}"
+    );
+}
+
+#[test]
+fn inlined_globs_require_one_definition_across_all_rows() {
+    let dir = project();
+    fs::write(
+        dir.path().join("api/src/lib.rs"),
+        r#"
+pub mod a { pub struct Key(pub u8); }
+pub mod b { pub struct Key(pub u32); }
+mod private { pub struct Key(pub u64); }
+pub mod both { #[doc(inline)] pub use crate::a::*; #[doc(inline)] pub use crate::b::*; }
+pub mod mixed { #[doc(inline)] pub use crate::a::*; pub use crate::b::*; }
+pub mod auto { pub use crate::b::*; pub use crate::private::*; }
+pub mod same { pub use crate::a::Key; }
+pub mod shared { #[doc(inline)] pub use crate::a::*; pub use crate::same::*; }
+"#,
+    )
+    .unwrap();
+    for scope in ["both", "mixed", "auto"] {
+        let error = failure(query(dir.path(), &format!("alias::{scope}::Key"), &[]));
+        assert!(error.contains("ambiguous"), "{scope}: {error}");
+    }
+    let report = success(query(dir.path(), "alias::shared::Key", &[]));
+    assert!(report.contains("pub struct Key(pub u8)"), "{report}");
+}
+
+#[test]
+fn rust_2018_default_resolver_uses_manifest_scoped_features() {
+    let dir = project();
+    let app = dir.path().join("app");
+    let manifest = app.join("Cargo.toml");
+    // Make the consumer its own workspace, with the edition's implicit resolver.
+    let contents = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("2024", "2018");
+    fs::write(manifest, format!("{contents}\n[workspace]\n")).unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&app)
+            .output()
+            .unwrap(),
+    );
+    for (flags, name) in [
+        (&[][..], "baseline"),
+        (
+            &["--no-default-features", "--features", "extra"][..],
+            "Extra",
+        ),
+        (&["--all-features"][..], "Extra"),
+    ] {
+        let report = success(query(&app, &format!("alias::{name}"), flags));
+        assert!(
+            report.contains(&format!("pub fn {name}"))
+                || report.contains(&format!("pub struct {name}"))
+        );
+    }
+    assert!(
+        failure(query(&app, "alias::baseline", &["--no-default-features"])).contains("not found")
+    );
+}
+
+#[test]
+fn rustc_response_changes_rebuild_inlined_dependencies() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("inner/src/lib.rs"),
+        r#"
+#![allow(unexpected_cfgs)]
+#[cfg(blue)] pub struct Key(pub u8);
+#[cfg(not(blue))] pub struct Key(pub u64);
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("api/src/lib.rs"), "pub use inner::Key;").unwrap();
+    let flags = root.join("flags");
+    let lookup = || {
+        success(
+            query_command(root, "alias::Key", &[])
+                .env("RUSTFLAGS", format!("@{}", flags.display()))
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .output()
+                .unwrap(),
+        )
+    };
+    fs::write(&flags, "--cfg\nblue\n").unwrap();
+    let first = lookup();
+    assert!(first.contains("pub struct Key(pub u8)"));
+    fs::write(&flags, "--cfg\nred\n").unwrap();
+    let second = lookup();
+    assert!(second.contains("pub struct Key(pub u64)"));
+    assert_ne!(paths(&first, "source: "), paths(&second, "source: "));
+    assert_eq!(paths(&second, "source: "), paths(&lookup(), "source: "));
+}
+
+#[test]
+#[cfg(unix)]
+fn editing_a_rustdoc_wrapper_on_path_preserves_both_reports() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#![allow(unexpected_cfgs)]
+#[cfg(blue)] pub struct Key(pub u8);
+#[cfg(red)] pub struct Key(pub u64);
+"#,
+    )
+    .unwrap();
+    let wrapper = root.join("doc-wrapper");
+    let mut command = query_command(root, "alias::Key", &[]);
+    command.env("RUSTDOC", "doc-wrapper").env(
+        "PATH",
+        std::env::join_paths(
+            std::iter::once(root.to_path_buf())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap(),
+    );
+    let mut lookup = |color| {
+        fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec rustdoc --cfg {color} \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = success(command.output().unwrap());
+        paths(&report, "markdown: ").remove(0)
+    };
+    let first = lookup("blue");
+    let second = lookup("red");
+    assert!(
+        fs::read_to_string(first)
+            .unwrap()
+            .contains("pub struct Key(pub u8)")
+    );
+    assert!(
+        fs::read_to_string(second)
+            .unwrap()
+            .contains("pub struct Key(pub u64)")
+    );
+}
+
+#[test]
+fn grouped_self_reexports_leave_value_globs_visible() {
+    let dir = project();
+    fs::write(
+        dir.path().join("api/src/lib.rs"),
+        r#"
+pub mod other { pub mod item { pub struct Inner; } pub fn item() {} }
+pub mod more { pub fn unrelated() {} }
+pub mod values { pub fn item() {} }
+pub mod a { pub use crate::other::item::{self}; pub use crate::more::*; }
+pub mod b { pub use crate::other::item::{self as renamed}; pub use crate::more::*; }
+pub mod c { pub use crate::other::item::{self}; pub use crate::values::*; }
+"#,
+    )
+    .unwrap();
+    let report = success(query(
+        dir.path(),
+        "use alias::{a::item,b::renamed,c::item::Inner};",
+        &[],
+    ));
+    let pages = paths(&report, "source: ");
+    assert!(pages[0].ends_with("other/item/index.html"));
+    assert_eq!(pages[0], pages[1]);
+    assert!(pages[2].ends_with("other/item/struct.Inner.html"));
+    assert!(failure(query(dir.path(), "alias::c::item", &[])).contains("ambiguous"));
 }
