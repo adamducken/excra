@@ -11,15 +11,28 @@ pub(crate) struct ImportPath {
 }
 
 pub(crate) fn identifier_key(name: &str) -> Cow<'_, str> {
-    ComposingNormalizer::new_nfc().normalize(name.strip_prefix("r#").unwrap_or(name))
+    let stripped = name.strip_prefix("r#").unwrap_or(name);
+    if stripped.is_ascii() {
+        return Cow::Borrowed(stripped);
+    }
+    ComposingNormalizer::new_nfc().normalize(stripped)
 }
 
 impl ImportPath {
     pub(crate) fn full_path(&self) -> String {
-        let mut parts = vec![self.crate_name.clone()];
-        parts.extend(self.segments.clone());
-        parts.push(self.item.clone());
-        parts.join("::")
+        let capacity = self.crate_name.len()
+            + self.segments.iter().map(|s| s.len() + 2).sum::<usize>()
+            + self.item.len()
+            + 2;
+        let mut out = String::with_capacity(capacity);
+        out.push_str(&self.crate_name);
+        for segment in &self.segments {
+            out.push_str("::");
+            out.push_str(segment);
+        }
+        out.push_str("::");
+        out.push_str(&self.item);
+        out
     }
 }
 

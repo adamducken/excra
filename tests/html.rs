@@ -560,9 +560,19 @@ fn configured_build_directory_does_not_receive_excra_artifacts() {
     .unwrap();
     let report = success(query(root, "use alias::Record;", &[]));
     let page = paths(&report, "source: ").remove(0);
-    let doc_build = page.ancestors().nth(3).unwrap();
+    let doc_build = page.ancestors().nth(3).unwrap().to_path_buf();
     let probe_build = root.join("target/excra/platform");
-    for (build, prefix) in [(doc_build, "api-"), (&probe_build, "excra-platform-")] {
+    let shared_doc_build = fs::read_dir(root.join("target/excra"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("build-"))
+                && path.join("debug/.fingerprint").is_dir()
+        })
+        .unwrap_or(doc_build);
+    for (build, prefix) in [(shared_doc_build, "api-"), (probe_build, "excra-platform-")] {
         let fingerprints = build.join("debug/.fingerprint");
         let mut entries = fs::read_dir(&fingerprints)
             .unwrap_or_else(|error| panic!("{}: {error}", fingerprints.display()));
@@ -640,17 +650,18 @@ fn main() {
     let crate_docs = page.parent().unwrap();
     for file in [
         "index.html",
-        "index.md",
-        "all.md",
-        "fn.baseline.md",
-        "trait.Worker.md",
-        "enum.Kind.md",
-        "struct.Renamed.md",
-        "nested/index.md",
-        "nested/struct.Item.md",
+        "all.html",
+        "struct.Record.html",
+        "struct.Record.md",
+        "trait.Worker.html",
+        "nested/struct.Item.html",
     ] {
         assert!(crate_docs.join(file).is_file(), "missing {file}");
     }
+    assert!(
+        !crate_docs.join("trait.Worker.md").exists(),
+        "default on-demand query should not convert unrequested sibling pages"
+    );
     let docs = crate_docs.parent().unwrap();
     for crate_name in ["app", "inner", "unrelated", "dev_api", "build_api"] {
         assert!(!docs.join(crate_name).exists(), "documented {crate_name}");
@@ -668,7 +679,31 @@ fn main() {
         paths(&report, "source: ")[0].parent().unwrap(),
         crate_docs.join("nested")
     );
+    assert!(crate_docs.join("nested/struct.Item.md").is_file());
     assert_eq!(fs::metadata(&page).unwrap().modified().unwrap(), html_time);
+    assert_eq!(
+        fs::metadata(page.with_extension("md"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        markdown_time
+    );
+    let all = query(dir.path(), "use alias::Record;", &["--all-markdown"]);
+    let progress = String::from_utf8_lossy(&all.stderr);
+    assert!(!progress.contains("Documenting api"), "{progress}");
+    let _ = success(all);
+    for file in [
+        "index.md",
+        "all.md",
+        "fn.baseline.md",
+        "trait.Worker.md",
+        "enum.Kind.md",
+        "struct.Renamed.md",
+        "nested/index.md",
+        "nested/struct.Item.md",
+    ] {
+        assert!(crate_docs.join(file).is_file(), "missing {file}");
+    }
     assert_eq!(
         fs::metadata(page.with_extension("md"))
             .unwrap()
@@ -1905,7 +1940,7 @@ fn documentation_selects_the_source_when_name_and_version_collide() {
         .output()
         .unwrap();
     assert!(locked.status.success());
-    let report = success(query(root, "use alias::Item;", &[]));
+    let report = success(query(root, "use alias::Item;", &["--all-markdown"]));
     assert!(report.contains("pub inner: Item"), "{report}");
 }
 
@@ -2203,7 +2238,7 @@ fn source_globs_resolve_with_fenced_docs_and_backtick_literals() {
                 .output()
                 .unwrap(),
         );
-        let report = success(query(root, "use alias::Item;", &[]));
+        let report = success(query(root, "use alias::Item;", &["--all-markdown"]));
         assert!(report.contains("pub struct Item"), "{prefix}: {report}");
     }
 }
@@ -4238,7 +4273,7 @@ fn markdown_redirects_link_to_the_canonical_markdown_page() {
         "mod imp { pub struct Item; } pub use imp::Item;",
     )
     .unwrap();
-    let report = success(query(root, "use alias::Item;", &[]));
+    let report = success(query(root, "use alias::Item;", &["--all-markdown"]));
     let canonical = paths(&report, "markdown: ").remove(0);
     let redirect = canonical.with_file_name("imp").join("struct.Item.md");
     let content = fs::read_to_string(&redirect).unwrap();
@@ -5472,4 +5507,42 @@ pub mod c { pub use crate::other::item::{self}; pub use crate::values::*; }
     assert_eq!(pages[0], pages[1]);
     assert!(pages[2].ends_with("other/item/struct.Inner.html"));
     assert!(failure(query(dir.path(), "alias::c::item", &[])).contains("ambiguous"));
+}
+
+#[test]
+fn unrelated_lockfile_changes_reuse_cached_documentation() {
+    let dir = project();
+    let root = dir.path();
+    let first = query(root, "use alias::{Record, Kind::One, Kind::Two};", &[]);
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("Documenting api"),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_report = success(first);
+    let first_pages = paths(&first_report, "source: ");
+    assert_eq!(first_pages.len(), 3);
+    assert_eq!(first_pages[1], first_pages[2]);
+
+    // Bump an unrelated dev-only dependency version and refresh Cargo.lock.
+    let dev_manifest = root.join("dev-api/Cargo.toml");
+    fs::write(
+        &dev_manifest,
+        fs::read_to_string(&dev_manifest)
+            .unwrap()
+            .replace("version = \"0.1.0\"", "version = \"0.2.0\""),
+    )
+    .unwrap();
+    let lock_refresh = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(lock_refresh.status.success());
+
+    let second = query(root, "use alias::Record;", &[]);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(!stderr.contains("Documenting api"), "{stderr}");
+    let second_report = success(second);
+    assert_eq!(paths(&second_report, "source: ")[0], first_pages[0]);
 }

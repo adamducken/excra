@@ -47,6 +47,7 @@ pub(crate) struct Args {
     pub(crate) consumer: Option<Consumer>,
     pub(crate) include_dev: bool,
     pub(crate) include_build: bool,
+    pub(crate) all_markdown: bool,
     pub(crate) feature_selection: FeatureSelection,
 }
 
@@ -73,6 +74,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
     let mut consumer = None;
     let mut include_dev = false;
     let mut include_build = false;
+    let mut all_markdown = false;
     let mut feature_selection = FeatureSelection::default();
     let mut use_line = None;
     let mut args = args.into_iter().peekable();
@@ -122,6 +124,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
             Some("--no-default-features") => feature_selection.no_default_features = true,
             Some("--include-dev") => include_dev = true,
             Some("--include-build") => include_build = true,
+            Some("--all-markdown") => all_markdown = true,
             Some("-h" | "--help") => return Ok(ParsedCommand::Help),
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown argument: {option}\n{}", usage()));
@@ -153,6 +156,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
         consumer,
         include_dev,
         include_build,
+        all_markdown,
         feature_selection,
     }))
 }
@@ -168,7 +172,7 @@ fn starts_with_dash(value: &OsStr) -> bool {
 }
 
 pub(crate) fn usage() -> String {
-    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build]\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)".to_string()
+    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown]\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)\n  --all-markdown   convert every HTML API page of the requested crate to Markdown".to_string()
 }
 
 #[cfg(test)]
@@ -196,6 +200,7 @@ mod tests {
             "wasm32-unknown-unknown",
             "--include-dev",
             "--include-build",
+            "--all-markdown",
         ])
         .unwrap();
 
@@ -205,6 +210,7 @@ mod tests {
         assert_eq!(parsed.target.as_deref(), Some("wasm32-unknown-unknown"));
         assert!(parsed.include_dev);
         assert!(parsed.include_build);
+        assert!(parsed.all_markdown);
     }
 
     #[test]

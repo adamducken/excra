@@ -7,9 +7,9 @@ mod rustdoc_html;
 
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
 use cli::{Consumer, FeatureSelection, ParsedCommand};
-use resolver::{DependencyFilter, ResolvedDependency, select_package};
+use resolver::{DependencyFilter, MetadataIndex, ResolvedDependency, package_spec, select_package};
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -31,38 +31,41 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args = match cli::parse_command()? {
         ParsedCommand::Run(args) => args,
-        ParsedCommand::Help => return write_output(&cli::usage()),
+        ParsedCommand::Help => return write_output(&[cli::usage()]),
     };
     let imports = imports::parse_use_lines(&args.use_line)?;
     let requested_manifest = args.root.join("Cargo.toml");
     let manifest = requested_manifest
         .canonicalize()
         .map_err(|error| format!("cannot read {}: {error}", requested_manifest.display()))?;
-    let base = metadata_for(
-        &manifest,
-        &manifest,
-        args.target.as_deref(),
-        &FeatureSelection::default(),
-        true,
-    )?;
+
+    // Wave 0: workspace discovery overlaps with Cargo config loading and rustdoc probing.
+    let (base, config_and_rustdoc) = std::thread::scope(|scope| {
+        let base_handle = scope.spawn(|| {
+            metadata_for(
+                &manifest,
+                &manifest,
+                args.target.as_deref(),
+                &FeatureSelection::default(),
+                true,
+            )
+        });
+        let config_handle = scope.spawn(|| -> Result<_, String> {
+            let config = cargo_graph::CargoConfig::load(&manifest)?;
+            let rustdoc = cargo_graph::RustdocIdentity::probe(&manifest, &config);
+            Ok((config, rustdoc))
+        });
+        (
+            base_handle.join().expect("metadata thread panicked"),
+            config_handle.join().expect("config thread panicked"),
+        )
+    });
+    let base = base?;
+    let (config, rustdoc) = config_and_rustdoc?;
+
     let selected = select_package(&base, &manifest, args.package.as_deref())?;
-    // Resolver 1 treats package/feature as a dependency feature. The
-    // selected manifest already scopes unqualified features to this member.
-    let metadata_features = if rustdoc_html::resolver_version(&base)? == "1" {
-        args.feature_selection.clone()
-    } else {
-        package_features(selected, &args.feature_selection)
-    };
-    let metadata = metadata_for(
-        selected.manifest_path.as_std_path(),
-        &manifest,
-        None,
-        &metadata_features,
-        false,
-    )?;
-    let root = select_package(&metadata, &manifest, args.package.as_deref())?;
-    let proc_macro = root.targets.iter().any(|target| target.is_proc_macro());
-    let has_binary = root.targets.iter().any(|target| target.is_bin());
+    let proc_macro = selected.targets.iter().any(|target| target.is_proc_macro());
+    let has_binary = selected.targets.iter().any(|target| target.is_bin());
     let mixed = proc_macro && has_binary;
     if mixed && args.consumer.is_none() {
         return Err("selected package contains a proc-macro library and a binary; pass --consumer lib or --consumer bin".into());
@@ -73,23 +76,90 @@ fn run() -> Result<(), String> {
                 .into(),
         );
     }
-    let target_platform = cargo_graph::platform(&manifest, &metadata, args.target.as_deref())?;
-    let host_platform = cargo_graph::host_platform(&manifest, &metadata, args.target.as_deref())?;
-    let feature_graph = cargo_graph::features(
-        &manifest,
-        &metadata,
-        root,
-        &args.feature_selection,
-        args.target.as_deref(),
-        args.include_dev,
-    )?;
+    let resolver_version = rustdoc_html::resolver_version(&base)?;
+    // Resolver 1 treats package/feature as a dependency feature. The
+    // selected manifest already scopes unqualified features to this member.
+    let metadata_features = if resolver_version == "1" {
+        args.feature_selection.clone()
+    } else {
+        package_features(selected, &args.feature_selection)
+    };
+    let compiler = compiler::Context::new(&manifest, &base, &config)?;
+    let selected_manifest = selected.manifest_path.clone().into_std_path_buf();
+    let selected_spec = package_spec(selected);
+    let target_directory = base.target_directory.clone().into_std_path_buf();
+    drop(base);
+
+    let targeted = cargo_graph::targeted(args.target.as_deref(), &config);
+    let default_context = compiler::Context::default();
+    let tree_request = cargo_graph::TreeRequest {
+        selection: &args.feature_selection,
+        target: args.target.as_deref(),
+        include_dev: args.include_dev,
+        context: &default_context,
+    };
+
+    // Wave 1: full metadata, root cargo tree, and compiler/platform probes run concurrently.
+    let (metadata, raw_tree, probes) = std::thread::scope(|scope| {
+        let metadata_handle = scope.spawn(|| {
+            metadata_for(
+                &selected_manifest,
+                &manifest,
+                None,
+                &metadata_features,
+                false,
+            )
+        });
+        let tree_handle = scope.spawn(|| {
+            cargo_graph::raw_tree(&manifest, &selected_manifest, &selected_spec, &tree_request)
+        });
+        let probe_handle = scope.spawn(|| -> Result<_, String> {
+            let target_platform = cargo_graph::platform_in(
+                &manifest,
+                &target_directory,
+                args.target.as_deref(),
+                &default_context,
+            )?;
+            let rustc_version = cargo_graph::compiler_version_in(&manifest, &target_directory)?;
+            let host_platform = if targeted {
+                cargo_graph::host_platform_in(&manifest, &target_directory, &rustc_version)?
+            } else {
+                target_platform.clone()
+            };
+            Ok((target_platform, rustc_version, host_platform))
+        });
+        (
+            metadata_handle.join().expect("metadata thread panicked"),
+            tree_handle.join().expect("cargo tree thread panicked"),
+            probe_handle.join().expect("platform probe thread panicked"),
+        )
+    });
+    let metadata = metadata?;
+    let (target_platform, rustc_version, host_platform) = probes?;
+    let root = select_package(&metadata, &manifest, args.package.as_deref())?;
+    let index = MetadataIndex::new(&metadata);
+    let feature_graph =
+        cargo_graph::parse_features_output(&manifest, &metadata, root, &tree_request, &raw_tree?)?;
+
+    let session = cargo_graph::CargoSession {
+        manifest,
+        target: args.target,
+        config,
+        resolver_version,
+        targeted,
+        compiler,
+        rustc_version,
+        target_platform,
+        host_platform,
+        rustdoc,
+    };
     let feature_graph = if args.consumer == Some(Consumer::Binary) {
         cargo_graph::binary_features(
-            &manifest,
+            &session,
             &metadata,
+            &index,
             root,
             &metadata_features,
-            args.target.as_deref(),
             args.include_dev,
             &feature_graph,
         )?
@@ -103,8 +173,8 @@ fn run() -> Result<(), String> {
             include_dev: args.include_dev,
             include_build: args.include_build,
         },
-        &target_platform,
-        &host_platform,
+        &session.target_platform,
+        &session.host_platform,
         &feature_graph,
     );
 
@@ -159,38 +229,59 @@ fn run() -> Result<(), String> {
         for (unit, queries) in by_unit {
             let (_, (_, dependency, _)) = queries[0];
             let host_context = unit.1;
+            let crate_name = dependency.target.name.replace('-', "_");
             let docs = rustdoc_html::generate(
-                &manifest,
+                &session,
                 &metadata,
-                args.target.as_deref(),
+                &index,
                 dependency,
                 &feature_graph,
                 host_context,
             )?;
-            // Keep only one crate lock at a time, through every page read.
+            // Keep only one crate lock at a time, through every page conversion and read.
+            if args.all_markdown {
+                docs.convert_all(&crate_name)?;
+            }
             let mut lookup = docs.lookup();
-            let crate_name = dependency.target.name.replace('-', "_");
-            for (index, (import, dependency, _)) in queries {
+            let mut resolved_pages = Vec::with_capacity(queries.len());
+            let mut pages = Vec::with_capacity(queries.len());
+            for (query_index, (import, dependency, _)) in queries {
                 let page = lookup.find_page(&crate_name, import)?;
-                let markdown = page.with_extension("md");
-                reports_for_group[index] = render_report(
+                pages.push(page.clone());
+                resolved_pages.push((query_index, import, dependency, page));
+            }
+            let markdown_contents = docs.ensure_markdown_pages(&pages)?;
+            for (query_index, import, dependency, page) in resolved_pages {
+                let (markdown, content) = &markdown_contents[&page];
+                reports_for_group[query_index] = render_report(
                     root,
                     dependency,
                     import,
                     &args.feature_selection,
                     &page,
-                    &markdown,
+                    markdown,
+                    content,
                 )?;
             }
         }
         reports.extend(reports_for_group);
     }
-    write_output(&reports.join("\n"))
+    write_output(&reports)
 }
 
-fn write_output(output: &str) -> Result<(), String> {
-    let mut stdout = io::stdout().lock();
-    match writeln!(stdout, "{output}").and_then(|()| stdout.flush()) {
+fn write_output(reports: &[String]) -> Result<(), String> {
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let write = (|| -> io::Result<()> {
+        for (index, report) in reports.iter().enumerate() {
+            if index > 0 {
+                stdout.write_all(b"\n")?;
+            }
+            stdout.write_all(report.as_bytes())?;
+        }
+        stdout.write_all(b"\n")?;
+        stdout.flush()
+    })();
+    match write {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(error) => Err(format!("cannot write to stdout: {error}")),
@@ -273,9 +364,8 @@ fn render_report(
     features: &FeatureSelection,
     page: &Path,
     markdown: &Path,
+    content: &str,
 ) -> Result<String, String> {
-    let content = std::fs::read_to_string(markdown)
-        .map_err(|error| format!("cannot read {}: {error}", markdown.display()))?;
     if content.trim().is_empty() {
         return Err(format!("empty Markdown in {}", markdown.display()));
     }

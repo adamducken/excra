@@ -4,8 +4,9 @@
 
 Excra takes a Rust `use` declaration, resolves its direct dependency in your
 Cargo project, generates ordinary rustdoc HTML with stable Cargo, and converts
-every API page of the requested crate to Markdown with
-[html-to-markdown-rs](https://crates.io/crates/html-to-markdown-rs).
+the requested API pages to Markdown with
+[html-to-markdown-rs](https://crates.io/crates/html-to-markdown-rs) (pass
+`--all-markdown` to convert every HTML API page of the requested crate).
 
 ```bash
 excra 'use syn::{parse_file, File};' --root /path/to/project
@@ -72,7 +73,7 @@ The normal pipeline is:
 cargo metadata --locked
 cargo tree --offline --locked --package <consumer>
 cargo doc --offline --locked --no-deps --lib --package <requested-crate>
-all requested-crate HTML API pages → html-to-markdown-rs → .md files
+requested HTML API pages (or all crate pages with --all-markdown) → html-to-markdown-rs → .md files
 requested item pages → stdout
 ```
 
@@ -91,13 +92,14 @@ With no `--target`, Cargo handles its configured target.
 The isolated manifest uses its default development profile; root manifest
 profile and patch overrides are not copied.
 
-HTML, Markdown, and build artifacts remain under `target/excra/docs-*`, relative
-to Cargo's target directory. Matching crate, feature, target, lockfile, Cargo
-configuration, compiler, and rustdoc flag selections reuse build artifacts and
-unchanged Markdown. Other selections use separate directories. Each crate's cache
-stays locked until its requested reports have been copied into memory.
-Cargo progress is displayed on stderr. Remove
-`target/excra` when you no longer need the generated files.
+HTML, Markdown, and build artifacts remain under `target/excra/docs-*` and
+shared dependency build caches under `target/excra/build-*`, relative to
+Cargo's target directory. Matching crate, feature, target, closure lockfile,
+Cargo configuration, compiler, and rustdoc flag selections reuse build
+artifacts and unchanged Markdown. Other selections use separate directories.
+Each crate's cache stays locked until its requested reports have been copied
+into memory. Cargo progress is displayed on stderr. Remove `target/excra` when
+you no longer need the generated files.
 
 Markdown files sit beside their HTML pages, keeping relative source and API
 links usable. Navigation and interface controls are omitted from Markdown.

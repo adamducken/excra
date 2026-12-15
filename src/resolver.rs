@@ -1,7 +1,42 @@
-use cargo_metadata::{DependencyKind, Metadata, Package, PackageId, Target};
-use std::collections::HashMap;
+use cargo_metadata::{DependencyKind, Metadata, Node, Package, PackageId, Target};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::{error::Error, fmt};
+
+pub(crate) struct MetadataIndex<'a> {
+    pub(crate) packages: HashMap<&'a PackageId, &'a Package>,
+    pub(crate) nodes: HashMap<&'a PackageId, &'a Node>,
+    pub(crate) workspace_members: HashSet<&'a PackageId>,
+}
+
+impl<'a> MetadataIndex<'a> {
+    pub(crate) fn new(metadata: &'a Metadata) -> Self {
+        let packages = metadata
+            .packages
+            .iter()
+            .map(|package| (&package.id, package))
+            .collect();
+        let nodes = metadata
+            .resolve
+            .as_ref()
+            .map(|resolve| resolve.nodes.iter().map(|node| (&node.id, node)).collect())
+            .unwrap_or_default();
+        let workspace_members = metadata.workspace_members.iter().collect();
+        Self {
+            packages,
+            nodes,
+            workspace_members,
+        }
+    }
+
+    pub(crate) fn package(&self, id: &PackageId) -> Option<&'a Package> {
+        self.packages.get(id).copied()
+    }
+
+    pub(crate) fn node(&self, id: &PackageId) -> Option<&'a Node> {
+        self.nodes.get(id).copied()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ResolveError {
@@ -152,11 +187,16 @@ pub(crate) fn select_package<'a>(
     manifest_path: &Path,
     package_selector: Option<&str>,
 ) -> Result<&'a Package, String> {
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .map(|package| (&package.id, package))
+        .collect::<HashMap<_, _>>();
     if let Some(selector) = package_selector {
         let mut matches = metadata
             .workspace_members
             .iter()
-            .filter_map(|id| package_by_id(&metadata.packages, id))
+            .filter_map(|id| packages_by_id.get(id).copied())
             .filter(|package| package.name == selector || package.id.to_string() == selector)
             .collect::<Vec<_>>();
         matches.sort_by(|left, right| left.id.repr.cmp(&right.id.repr));
@@ -180,7 +220,7 @@ pub(crate) fn select_package<'a>(
     if let Some(package) = metadata
         .workspace_members
         .iter()
-        .filter_map(|id| package_by_id(&metadata.packages, id))
+        .filter_map(|id| packages_by_id.get(id).copied())
         .find(|package| package.manifest_path.as_std_path() == manifest_path)
     {
         return Ok(package);

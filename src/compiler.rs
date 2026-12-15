@@ -1,4 +1,6 @@
+use crate::cargo_graph::CargoConfig;
 use cargo_metadata::{Metadata, Package};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -8,7 +10,7 @@ const GENERAL: &str = "EXCRA_COMPILER_GENERAL_WRAPPER";
 const WORKSPACE: &str = "EXCRA_COMPILER_WORKSPACE_WRAPPER";
 const HTML_RUSTDOC: &str = "EXCRA_HTML_RUSTDOC";
 
-#[derive(Default, Hash)]
+#[derive(Clone, Default, Hash)]
 pub(crate) struct Context {
     pub(crate) suppress_target_flags: bool,
     pub(crate) lockfile: Option<PathBuf>,
@@ -30,7 +32,7 @@ impl Context {
     pub(crate) fn new(
         manifest: &Path,
         metadata: &Metadata,
-        configuration: &[(PathBuf, String)],
+        configuration: &CargoConfig,
     ) -> Result<Self, String> {
         let workspace = wrapper(
             manifest,
@@ -49,10 +51,11 @@ impl Context {
             "RUSTC_WRAPPER",
             "CARGO_BUILD_RUSTC_WRAPPER",
         );
+        let workspace_ids = metadata.workspace_members.iter().collect::<HashSet<_>>();
         let mut members = metadata
             .packages
             .iter()
-            .filter(|package| metadata.workspace_members.contains(&package.id))
+            .filter(|package| workspace_ids.contains(&package.id))
             .map(|package| {
                 package
                     .manifest_path
@@ -94,11 +97,14 @@ impl Context {
     }
 
     pub(crate) fn wraps(&self, package: &Package) -> bool {
+        if self.members.is_empty() {
+            return false;
+        }
         package
             .manifest_path
             .parent()
             .and_then(|path| path.as_std_path().canonicalize().ok())
-            .is_some_and(|path| self.members.contains(&path))
+            .is_some_and(|path| self.members.binary_search(&path).is_ok())
     }
 
     pub(crate) fn workspace_enabled(&self) -> bool {
@@ -108,7 +114,7 @@ impl Context {
 
 fn wrapper(
     manifest: &Path,
-    configuration: &[(PathBuf, String)],
+    configuration: &CargoConfig,
     key: &str,
     environment: &str,
     build_environment: &str,
@@ -124,12 +130,11 @@ fn wrapper(
                 .to_path_buf(),
         ))
     } else {
-        configuration.iter().rev().find_map(|(file, contents)| {
-            let table = contents.parse::<toml::Table>().ok()?;
-            let value = table.get("build")?.get(key)?.as_str()?;
+        configuration.files.iter().rev().find_map(|file| {
+            let value = file.table.get("build")?.get(key)?.as_str()?;
             Some((
                 OsString::from(value),
-                file.parent()?.parent()?.to_path_buf(),
+                file.path.parent()?.parent()?.to_path_buf(),
             ))
         })
     };
@@ -148,7 +153,7 @@ fn wrapper(
     })
 }
 
-pub(crate) fn rustdoc_executable(manifest: &Path, configuration: &[(PathBuf, String)]) -> OsString {
+pub(crate) fn rustdoc_executable(manifest: &Path, configuration: &CargoConfig) -> OsString {
     wrapper(
         manifest,
         configuration,
@@ -199,14 +204,13 @@ pub(crate) fn run_wrapper() -> Result<ExitCode, String> {
         // Comment HTML must not escape rustdoc's wrappers and forge metadata.
         // Force diagnostics despite crate lint levels or --cap-lints, without
         // replacing any configured rustdoc flags or package selection.
-        let status = Command::new(&rustdoc)
+        let mut command = Command::new(&rustdoc);
+        command
             .args(arguments)
             .arg("--force-warn=rustdoc::invalid_html_tags")
             .env_remove(HTML_RUSTDOC)
-            .env("RUSTDOC", &rustdoc)
-            .status()
-            .map_err(|error| format!("cannot run rustdoc: {error}"))?;
-        return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
+            .env("RUSTDOC", &rustdoc);
+        return exec_or_status(command, "cannot run rustdoc");
     }
     let members: Vec<PathBuf> =
         serde_json::from_str(&std::env::var(MEMBERS).map_err(|error| error.to_string())?)
@@ -261,8 +265,18 @@ pub(crate) fn run_wrapper() -> Result<ExitCode, String> {
             "RUSTC_WORKSPACE_WRAPPER",
             workspace.as_deref().unwrap_or_default(),
         );
+    exec_or_status(command, "cannot run compiler wrapper")
+}
+
+fn exec_or_status(mut command: Command, context: &str) -> Result<ExitCode, String> {
+    #[cfg(unix)]
+    if std::env::var_os("LLVM_PROFILE_FILE").is_none() {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        return Err(format!("{context}: {error}"));
+    }
     let status = command
         .status()
-        .map_err(|error| format!("cannot run compiler wrapper: {error}"))?;
+        .map_err(|error| format!("{context}: {error}"))?;
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }

@@ -43,12 +43,14 @@ Markdown. Read signatures, docs, fields, variants, methods, and implementations
 from that page. Markdown preserves relative links to generated HTML and source
 pages.
 
-Excra generates complete HTML and Markdown API documentation for each requested
-crate, then prints only the requested item pages. It uses an isolated Cargo
-manifest with the resolved local source, selected features, and a copy of the
-project's lockfile, running `cargo doc --offline --no-deps --lib`. Required crate
-dependencies may compile; the consuming app and unrelated dependencies are not
-built or documented.
+Excra generates complete rustdoc HTML for each requested crate and converts the
+requested API pages to Markdown on demand (pass `--all-markdown` to convert
+every HTML page of the crate), then prints only the requested item pages. It
+uses an isolated Cargo manifest with the resolved local source, selected
+features, and a copy of the project's lockfile, running
+`cargo doc --offline --no-deps --lib`. Required crate dependencies may compile
+and share intermediate artifacts under `target/excra/build-*`; the consuming
+app and unrelated dependencies are not built or documented.
 
 Stable Rust 1.89 or newer suffices. Every subprocess uses `cargo` from `PATH`,
 including metadata; `CARGO` does not select the executable. Cargo uses the queried

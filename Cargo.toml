@@ -21,7 +21,12 @@ cargo_metadata = "0.23.1"
 html-to-markdown-rs = { version = "3", default-features = false, features = ["visitor"] }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 serde_json = "1"
-syn = { version = "2", default-features = false, features = ["clone-impls", "full", "parsing", "visit"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3"
 toml = { version = "0.9", default-features = false, features = ["display", "parse", "std", "serde"] }
 url = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

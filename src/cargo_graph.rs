@@ -1,14 +1,228 @@
 use crate::cli::FeatureSelection;
 use crate::compiler::Context;
-use crate::resolver::package_spec;
+use crate::resolver::{MetadataIndex, package_spec};
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
 use cargo_platform::{Cfg, Platform};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub(crate) const LOCKFILE_PATH_ENV: &str = "CARGO_RESOLVER_LOCKFILE_PATH";
+
+pub(crate) fn hash_file(path: &Path, hasher: &mut impl Hasher) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        false.hash(hasher);
+        return false;
+    };
+    true.hash(hasher);
+    let mut buffer = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => {
+                total.hash(hasher);
+                return true;
+            }
+            Ok(read) => {
+                hasher.write(&buffer[..read]);
+                total += read as u64;
+            }
+            Err(_) => {
+                false.hash(hasher);
+                return false;
+            }
+        }
+    }
+}
+
+pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut buffer = [0u8; 65_536];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            total.hash(&mut hasher);
+            return Some((total, hasher.finish()));
+        }
+        hasher.write(&buffer[..read]);
+        total += read as u64;
+    }
+}
+
+pub(crate) struct RustdocIdentity {
+    pub(crate) executable: OsString,
+    pub(crate) resolved_path: Option<PathBuf>,
+    pub(crate) file_fingerprint: Option<(u64, u64)>,
+    pub(crate) version_stdout: Option<Vec<u8>>,
+}
+
+impl RustdocIdentity {
+    pub(crate) fn probe(manifest: &Path, configuration: &CargoConfig) -> Self {
+        let executable = crate::compiler::rustdoc_executable(manifest, configuration);
+        let resolved_path = rustdoc_path(manifest, Path::new(&executable));
+        let file_fingerprint = resolved_path.as_deref().and_then(file_fingerprint);
+        let version_stdout = Command::new(&executable)
+            .current_dir(manifest.parent().expect("manifest has a parent"))
+            .arg("-vV")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| output.stdout);
+        Self {
+            executable,
+            resolved_path,
+            file_fingerprint,
+            version_stdout,
+        }
+    }
+}
+
+fn rustdoc_path(manifest: &Path, executable: &Path) -> Option<PathBuf> {
+    let cwd = manifest.parent()?;
+    if executable.components().count() > 1 {
+        return Some(cwd.join(executable));
+    }
+    let mut name = executable.to_path_buf();
+    if cfg!(windows) && name.extension().is_none() {
+        name.set_extension("exe");
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| cwd.join(dir).join(&name))
+        .find(|path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                path.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            path.is_file()
+        })
+}
+
+pub(crate) struct CargoSession {
+    pub(crate) manifest: PathBuf,
+    pub(crate) target: Option<String>,
+    pub(crate) config: CargoConfig,
+    pub(crate) resolver_version: String,
+    pub(crate) targeted: bool,
+    pub(crate) compiler: Context,
+    pub(crate) rustc_version: String,
+    pub(crate) target_platform: TargetPlatform,
+    pub(crate) host_platform: TargetPlatform,
+    pub(crate) rustdoc: RustdocIdentity,
+}
+
+pub(crate) struct TreeRequest<'a> {
+    pub(crate) selection: &'a FeatureSelection,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) include_dev: bool,
+    pub(crate) context: &'a Context,
+}
+
+pub(crate) struct ConfigFile {
+    pub(crate) path: PathBuf,
+    pub(crate) raw: String,
+    pub(crate) table: toml::Table,
+}
+
+type CargoVersion = ((u64, u64), bool);
+
+pub(crate) struct CargoConfig {
+    pub(crate) files: Vec<ConfigFile>,
+    cargo_version: OnceLock<Result<CargoVersion, String>>,
+}
+
+impl CargoConfig {
+    pub(crate) fn load(manifest: &Path) -> Result<Self, String> {
+        let manifest = std::path::absolute(manifest).map_err(|error| error.to_string())?;
+        let invocation = manifest.parent().expect("manifest has a parent");
+        let mut directories = invocation
+            .ancestors()
+            .map(|directory| directory.join(".cargo"))
+            .collect::<Vec<_>>();
+        if let Some(home) = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        {
+            // Every Cargo subprocess runs from this directory, including when
+            // excra itself was invoked elsewhere with --root.
+            directories.push(invocation.join(home));
+        }
+        let mut files = Vec::new();
+        let mut active = HashSet::new();
+        // Merge from the least specific directory; each file overrides includes.
+        let paths = directories
+            .into_iter()
+            .rev()
+            .map(|directory| {
+                let legacy = directory.join("config");
+                if legacy.is_file() {
+                    legacy
+                } else {
+                    directory.join("config.toml")
+                }
+            })
+            .collect::<Vec<_>>();
+        for path in &paths {
+            read_configuration(path, true, false, &mut active, &mut files)?;
+        }
+        let config = Self {
+            files,
+            cargo_version: OnceLock::new(),
+        };
+        if config
+            .files
+            .iter()
+            .any(|file| file.table.contains_key("include"))
+        {
+            let (version, nightly) = config.cargo_version(&manifest)?;
+            let unstable = || {
+                std::env::var("CARGO_UNSTABLE_CONFIG_INCLUDE")
+                    .ok()
+                    .and_then(|value| value.parse::<bool>().ok())
+                    .or_else(|| {
+                        config.files.iter().rev().find_map(|file| {
+                            file.table.get("unstable")?.get("config-include")?.as_bool()
+                        })
+                    })
+                    .unwrap_or(false)
+            };
+            if version >= (1, 94) || nightly && unstable() {
+                let mut files = Vec::new();
+                for path in &paths {
+                    read_configuration(path, true, true, &mut active, &mut files)?;
+                }
+                return Ok(Self {
+                    files,
+                    cargo_version: config.cargo_version,
+                });
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn cargo_version(&self, manifest: &Path) -> Result<CargoVersion, String> {
+        self.cargo_version
+            .get_or_init(|| cargo_version(manifest))
+            .clone()
+    }
+
+    pub(crate) fn hash_contents(&self, hasher: &mut impl Hasher) {
+        self.files.len().hash(hasher);
+        for file in &self.files {
+            file.path.hash(hasher);
+            file.raw.hash(hasher);
+        }
+    }
+}
 
 fn cargo_version(manifest: &Path) -> Result<((u64, u64), bool), String> {
     let output = Command::new("cargo")
@@ -37,15 +251,16 @@ fn cargo_version(manifest: &Path) -> Result<((u64, u64), bool), String> {
 
 pub(crate) fn configured_lockfile(
     manifest: &Path,
-    configuration: &[(PathBuf, String)],
+    configuration: &CargoConfig,
 ) -> Result<Option<PathBuf>, String> {
     let from_env = std::env::var_os(LOCKFILE_PATH_ENV);
-    let from_config = configuration.iter().rev().find_map(|(file, contents)| {
-        let table = contents.parse::<toml::Table>().ok()?;
-        let setting = table.get("resolver")?.get("lockfile-path")?.as_str()?;
-        Some(file.parent()?.parent()?.join(setting))
+    let from_config = configuration.files.iter().rev().find_map(|file| {
+        let setting = file.table.get("resolver")?.get("lockfile-path")?.as_str()?;
+        Some(file.path.parent()?.parent()?.join(setting))
     });
-    if from_env.is_none() && from_config.is_none() || cargo_version(manifest)?.0 < (1, 97) {
+    if from_env.is_none() && from_config.is_none()
+        || configuration.cargo_version(manifest)?.0 < (1, 97)
+    {
         return Ok(None);
     }
     Ok(from_env
@@ -58,6 +273,7 @@ pub(crate) fn configured_lockfile(
         .or(from_config))
 }
 
+#[derive(Clone)]
 pub(crate) struct TargetPlatform {
     pub(crate) name: String,
     pub(crate) cfg: Vec<Cfg>,
@@ -69,31 +285,19 @@ impl TargetPlatform {
     }
 }
 
-pub(crate) fn platform(
+pub(crate) fn platform_in(
     manifest: &Path,
-    metadata: &Metadata,
-    target: Option<&str>,
-) -> Result<TargetPlatform, String> {
-    platform_with_context(manifest, metadata, target, &Context::default())
-}
-
-pub(crate) fn platform_with_context(
-    manifest: &Path,
-    metadata: &Metadata,
+    target_directory: &Path,
     target: Option<&str>,
     context: &Context,
 ) -> Result<TargetPlatform, String> {
     parse_platform(&probe(
         manifest,
-        metadata,
+        target_directory,
         target,
         context,
         &["--print", "cfg", "--print", "target-libdir"],
     )?)
-}
-
-pub(crate) fn host_triple(manifest: &Path, metadata: &Metadata) -> Result<String, String> {
-    reported_host(&compiler_version(manifest, metadata)?).map(str::to_string)
 }
 
 pub(crate) fn reported_host(version: &str) -> Result<&str, String> {
@@ -103,36 +307,41 @@ pub(crate) fn reported_host(version: &str) -> Result<&str, String> {
         .ok_or_else(|| "Cargo's compiler did not report a host target".into())
 }
 
-pub(crate) fn compiler_version(manifest: &Path, metadata: &Metadata) -> Result<String, String> {
-    probe(manifest, metadata, None, &Context::default(), &["-vV"])
+pub(crate) fn compiler_version_in(
+    manifest: &Path,
+    target_directory: &Path,
+) -> Result<String, String> {
+    probe(
+        manifest,
+        target_directory,
+        None,
+        &Context::default(),
+        &["-vV"],
+    )
 }
 
-pub(crate) fn host_platform(
+pub(crate) fn host_platform_in(
     manifest: &Path,
-    metadata: &Metadata,
-    target: Option<&str>,
+    target_directory: &Path,
+    rustc_version: &str,
 ) -> Result<TargetPlatform, String> {
-    if !targeted(target, &cargo_configuration(manifest)?) {
-        return platform(manifest, metadata, None);
-    }
-    let host = host_triple(manifest, metadata)?;
+    let host = reported_host(rustc_version)?;
     parse_platform(&probe(
         manifest,
-        metadata,
-        Some(&host),
+        target_directory,
+        Some(host),
         &Context::without_target_flags(),
         &["--print", "cfg", "--print", "target-libdir"],
     )?)
 }
 
-pub(crate) fn targeted(target: Option<&str>, configuration: &[(PathBuf, String)]) -> bool {
+pub(crate) fn targeted(target: Option<&str>, configuration: &CargoConfig) -> bool {
     target.is_some()
         || std::env::var_os("CARGO_BUILD_TARGET").is_some()
-        || configuration.iter().any(|(_, contents)| {
-            contents
-                .parse::<toml::Table>()
-                .ok()
-                .and_then(|config| config.get("build")?.get("target").cloned())
+        || configuration.files.iter().any(|file| {
+            file.table
+                .get("build")
+                .and_then(|build| build.get("target"))
                 .is_some_and(|target| match target {
                     toml::Value::Array(targets) => !targets.is_empty(),
                     _ => true,
@@ -142,12 +351,12 @@ pub(crate) fn targeted(target: Option<&str>, configuration: &[(PathBuf, String)]
 
 fn probe(
     manifest: &Path,
-    metadata: &Metadata,
+    target_directory: &Path,
     target: Option<&str>,
     context: &Context,
     rustc_args: &[&str],
 ) -> Result<String, String> {
-    let directory = metadata.target_directory.join("excra");
+    let directory = target_directory.join("excra");
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let probe = tempfile::TempDir::new_in(&directory).map_err(|error| error.to_string())?;
     fs::write(
@@ -163,7 +372,7 @@ fn probe(
         .current_dir(manifest.parent().expect("manifest has a parent"))
         .args(["rustc", "--offline", "--lib", "--manifest-path"])
         .arg(probe.path().join("Cargo.toml"));
-    isolate_artifacts(&mut command, directory.join("platform").as_std_path());
+    isolate_artifacts(&mut command, &directory.join("platform"));
     if let Some(target) = target {
         command.args(["--target", target]);
     }
@@ -184,72 +393,20 @@ fn probe(
 }
 
 pub(crate) fn isolate_artifacts(command: &mut Command, directory: &Path) {
-    // Cargo 1.91 and later can put intermediates outside --target-dir.
-    command
-        .arg("--target-dir")
-        .arg(directory)
-        .env("CARGO_BUILD_BUILD_DIR", directory);
+    isolate_artifacts_split(command, directory, directory);
 }
 
-pub(crate) fn cargo_configuration(manifest: &Path) -> Result<Vec<(PathBuf, String)>, String> {
-    let manifest = std::path::absolute(manifest).map_err(|error| error.to_string())?;
-    let invocation = manifest.parent().expect("manifest has a parent");
-    let mut directories = invocation
-        .ancestors()
-        .map(|directory| directory.join(".cargo"))
-        .collect::<Vec<_>>();
-    if let Some(home) = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
-    {
-        // Every Cargo subprocess runs from this directory, including when
-        // excra itself was invoked elsewhere with --root.
-        directories.push(invocation.join(home));
-    }
-    let mut configuration = Vec::new();
-    let mut active = HashSet::new();
-    // Merge from the least specific directory; each file overrides includes.
-    let paths = directories
-        .into_iter()
-        .rev()
-        .map(|directory| {
-            let legacy = directory.join("config");
-            if legacy.is_file() {
-                legacy
-            } else {
-                directory.join("config.toml")
-            }
-        })
-        .collect::<Vec<_>>();
-    for path in &paths {
-        read_configuration(path, true, false, &mut active, &mut configuration)?;
-    }
-    let tables = configuration
-        .iter()
-        .filter_map(|(_, contents)| contents.parse::<toml::Table>().ok())
-        .collect::<Vec<_>>();
-    if tables.iter().any(|table| table.contains_key("include")) {
-        let (version, nightly) = cargo_version(&manifest)?;
-        let unstable = || {
-            std::env::var("CARGO_UNSTABLE_CONFIG_INCLUDE")
-                .ok()
-                .and_then(|value| value.parse::<bool>().ok())
-                .or_else(|| {
-                    tables
-                        .iter()
-                        .rev()
-                        .find_map(|table| table.get("unstable")?.get("config-include")?.as_bool())
-                })
-                .unwrap_or(false)
-        };
-        if version >= (1, 94) || nightly && unstable() {
-            configuration.clear();
-            for path in &paths {
-                read_configuration(path, true, true, &mut active, &mut configuration)?;
-            }
-        }
-    }
-    Ok(configuration)
+pub(crate) fn isolate_artifacts_split(
+    command: &mut Command,
+    target_directory: &Path,
+    build_directory: &Path,
+) {
+    // Cargo 1.91 and later separate intermediates (CARGO_BUILD_BUILD_DIR) from
+    // final outputs (--target-dir, including doc/). Older Cargo ignores the env.
+    command
+        .arg("--target-dir")
+        .arg(target_directory)
+        .env("CARGO_BUILD_BUILD_DIR", build_directory);
 }
 
 fn read_configuration(
@@ -257,7 +414,7 @@ fn read_configuration(
     optional: bool,
     load_includes: bool,
     active: &mut HashSet<PathBuf>,
-    configuration: &mut Vec<(PathBuf, String)>,
+    configuration: &mut Vec<ConfigFile>,
 ) -> Result<(), String> {
     // Keep the logical origin (including symlinks) for Cargo-relative paths;
     // canonicalization below is only for detecting recursive includes.
@@ -305,7 +462,11 @@ fn read_configuration(
         }
     }
     active.remove(&canonical);
-    configuration.push((path, contents));
+    configuration.push(ConfigFile {
+        path,
+        raw: contents,
+        table,
+    });
     Ok(())
 }
 
@@ -374,14 +535,19 @@ impl FeatureGraph {
 }
 
 pub(crate) fn binary_features(
-    manifest: &Path,
+    session: &CargoSession,
     metadata: &Metadata,
+    index: &MetadataIndex<'_>,
     root: &Package,
     selection: &FeatureSelection,
-    target: Option<&str>,
     include_dev: bool,
     library: &FeatureGraph,
 ) -> Result<FeatureGraph, String> {
+    let manifest = &session.manifest;
+    let target = session.target.as_deref();
+    let configuration = &session.config;
+    let resolver_version = &session.resolver_version;
+    let host = &session.host_platform;
     // Cargo tree selects a proc-macro package's library even when that package
     // also has a binary. A regular synthetic root exposes the binary's edges.
     let workspace_path = metadata.workspace_root.join("Cargo.toml");
@@ -390,8 +556,8 @@ pub(crate) fn binary_features(
         .parse::<toml::Table>()
         .map_err(|error| format!("cannot parse {workspace_path}: {error}"))?;
     let mut synthetic = format!(
-        "[package]\nname = 'excra-consumer'\nversion = '0.0.0'\nedition = '{}'\n[workspace]\nresolver = '{}'\n",
-        root.edition, crate::rustdoc_html::resolver_version(metadata)?,
+        "[package]\nname = 'excra-consumer'\nversion = '0.0.0'\nedition = '{}'\n[workspace]\nresolver = '{resolver_version}'\n",
+        root.edition,
     )
     .parse::<toml::Table>()
     .expect("synthetic consumer manifest is valid");
@@ -472,9 +638,6 @@ pub(crate) fn binary_features(
         .iter()
         .filter_map(|feature| feature.split_once('/'))
         .collect::<Vec<_>>();
-    let host = (!forwarded.is_empty())
-        .then(|| host_platform(manifest, metadata, target))
-        .transpose()?;
     let mut host_seeds = Vec::new();
     for dependency in &root.dependencies {
         let section = match dependency.kind {
@@ -526,9 +689,8 @@ pub(crate) fn binary_features(
         }
         let alias = dependency.rename.as_ref().unwrap_or(&dependency.name);
         if dependency.kind == DependencyKind::Normal
-            && host
-                .as_ref()
-                .is_some_and(|host| host.matches(dependency.target.as_ref()))
+            && !forwarded.is_empty()
+            && host.matches(dependency.target.as_ref())
         {
             let features = forwarded
                 .iter()
@@ -545,9 +707,8 @@ pub(crate) fn binary_features(
                             .any(|(kind, key)| {
                                 *kind == DependencyKind::Normal
                                     && library.units[key].features.iter().any(|f| f == feature)
-                                    && metadata.packages.iter().any(|package| {
-                                        package.id == key.0
-                                            && package.name == dependency.name
+                                    && index.package(&key.0).is_some_and(|package| {
+                                        package.name == dependency.name
                                             && dependency.req.matches(&package.version)
                                     })
                             })
@@ -580,8 +741,7 @@ pub(crate) fn binary_features(
     let temporary = tempfile::TempDir::new_in(directory).map_err(|error| error.to_string())?;
     let synthetic_manifest = temporary.path().join("Cargo.toml");
     let synthetic_lockfile = temporary.path().join("Cargo.lock");
-    let configuration = cargo_configuration(manifest)?;
-    let lockfile = configured_lockfile(manifest, &configuration)?.unwrap_or_else(|| {
+    let lockfile = configured_lockfile(manifest, configuration)?.unwrap_or_else(|| {
         metadata
             .workspace_root
             .join("Cargo.lock")
@@ -608,10 +768,12 @@ pub(crate) fn binary_features(
         manifest,
         &resolved,
         resolved.root_package().expect("synthetic root exists"),
-        &selection,
-        target,
-        include_dev,
-        &context,
+        &TreeRequest {
+            selection: &selection,
+            target,
+            include_dev,
+            context: &context,
+        },
     )?;
     let original = metadata
         .packages
@@ -666,6 +828,7 @@ fn absolutize_dependency_path(dependency: &mut toml::Value, base: &Path) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn features(
     manifest: &Path,
     metadata: &Metadata,
@@ -674,55 +837,73 @@ pub(crate) fn features(
     target: Option<&str>,
     include_dev: bool,
 ) -> Result<FeatureGraph, String> {
+    let context = Context::default();
     features_with_context(
         manifest,
         metadata,
         root,
-        selection,
-        target,
-        include_dev,
-        &Context::default(),
+        &TreeRequest {
+            selection,
+            target,
+            include_dev,
+            context: &context,
+        },
     )
 }
 
-pub(crate) fn features_with_context(
+fn tree_command(
+    manifest: &Path,
+    root_manifest: &Path,
+    root_spec: &str,
+    request: &TreeRequest<'_>,
+) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(manifest.parent().expect("manifest has a parent"))
+        .args([
+            "tree",
+            "--offline",
+            "--locked",
+            "--color",
+            "never",
+            "--manifest-path",
+        ])
+        .arg(root_manifest)
+        .args(["--package", root_spec, "--edges"])
+        .arg(if request.include_dev {
+            "normal,build,dev"
+        } else {
+            "normal,build"
+        })
+        .args(request.selection.cargo_args());
+    if let Some(target) = request.target {
+        command.args(["--target", target]);
+    }
+    request.context.apply(&mut command);
+    command
+}
+
+pub(crate) fn raw_tree(
+    manifest: &Path,
+    root_manifest: &Path,
+    root_spec: &str,
+    request: &TreeRequest<'_>,
+) -> Result<String, String> {
+    let mut command = tree_command(manifest, root_manifest, root_spec, request);
+    // Repeated rows still carry edges and features; expand each Cargo unit once.
+    tree_output(command.args(["--charset", "ascii", "--format", "\t{p}\t{f}"]))
+}
+
+pub(crate) fn parse_features_output(
     manifest: &Path,
     metadata: &Metadata,
     root: &Package,
-    selection: &FeatureSelection,
-    target: Option<&str>,
-    include_dev: bool,
-    context: &Context,
+    request: &TreeRequest<'_>,
+    output: &str,
 ) -> Result<FeatureGraph, String> {
-    let command = || {
-        let mut command = Command::new("cargo");
-        command
-            .current_dir(manifest.parent().expect("manifest has a parent"))
-            .args([
-                "tree",
-                "--offline",
-                "--locked",
-                "--color",
-                "never",
-                "--manifest-path",
-            ])
-            .arg(&root.manifest_path)
-            .args(["--package", &package_spec(root), "--edges"])
-            .arg(if include_dev {
-                "normal,build,dev"
-            } else {
-                "normal,build"
-            })
-            .args(selection.cargo_args());
-        if let Some(target) = target {
-            command.args(["--target", target]);
-        }
-        context.apply(&mut command);
-        command
-    };
-    // Repeated rows still carry edges and features; expand each Cargo unit once.
-    let output = tree_output(command().args(["--charset", "ascii", "--format", "\t{p}\t{f}"]))?;
-    let mut by_name: HashMap<String, Vec<&Package>> = HashMap::new();
+    let root_spec = package_spec(root);
+    let mut by_name: HashMap<String, Vec<&Package>> =
+        HashMap::with_capacity(metadata.packages.len());
     for package in &metadata.packages {
         by_name
             .entry(format!("{} v{}", package.name, package.version))
@@ -744,7 +925,12 @@ pub(crate) fn features_with_context(
         } else if !labels.contains_key(label) {
             // Let Cargo identify its display labels for source collisions.
             for package in candidates {
-                let mut inverted = command();
+                let mut inverted = tree_command(
+                    manifest,
+                    root.manifest_path.as_std_path(),
+                    &root_spec,
+                    request,
+                );
                 inverted.args([
                     "--invert",
                     &package_spec(package),
@@ -764,7 +950,22 @@ pub(crate) fn features_with_context(
             }
         }
     }
-    parse_tree(&output, &labels)
+    parse_tree(output, &labels)
+}
+
+pub(crate) fn features_with_context(
+    manifest: &Path,
+    metadata: &Metadata,
+    root: &Package,
+    request: &TreeRequest<'_>,
+) -> Result<FeatureGraph, String> {
+    let output = raw_tree(
+        manifest,
+        root.manifest_path.as_std_path(),
+        &package_spec(root),
+        request,
+    )?;
+    parse_features_output(manifest, metadata, root, request, &output)
 }
 
 fn tree_output(command: &mut Command) -> Result<String, String> {
@@ -857,6 +1058,15 @@ fn parse_tree(output: &str, labels: &HashMap<String, &Package>) -> Result<Featur
         stack.push(key);
         kinds.push(DependencyKind::Normal);
     }
+    let proc_macros = if !repeated.is_empty() {
+        labels
+            .values()
+            .filter(|package| package.targets.iter().any(|target| target.is_proc_macro()))
+            .map(|package| &package.id)
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
     while let Some((source, destination)) = repeated.pop() {
         let mut unit = units
             .get(&source)
@@ -865,9 +1075,7 @@ fn parse_tree(output: &str, labels: &HashMap<String, &Package>) -> Result<Featur
         unit.host = destination.1;
         for (kind, child) in &mut unit.dependencies {
             let source_child = child.clone();
-            let proc_macro = labels.values().any(|package| {
-                package.id == child.0 && package.targets.iter().any(|target| target.is_proc_macro())
-            });
+            let proc_macro = proc_macros.contains(&child.0);
             child.1 = (unit.host && *kind != DependencyKind::Development)
                 || *kind == DependencyKind::Build
                 || proc_macro;
@@ -953,7 +1161,7 @@ mod tests {
         assert_eq!(
             configuration
                 .iter()
-                .map(|(path, _)| path.clone())
+                .map(|file| file.path.clone())
                 .collect::<Vec<_>>(),
             [
                 root.join("shared.toml"),
