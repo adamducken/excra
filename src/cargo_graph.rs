@@ -3,11 +3,11 @@ use crate::compiler::Context;
 use crate::resolver::{MetadataIndex, package_spec};
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
 use cargo_platform::{Cfg, Platform};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -56,6 +56,33 @@ pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+pub(crate) fn executable_fingerprint(path: &Path) -> Option<(u64, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // Hash full contents for scripts/wrappers; use stat metadata for large binaries like rustup.
+    if metadata.len() <= 262_144 {
+        return file_fingerprint(path);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    if let Ok(modified) = metadata.modified()
+        && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+    {
+        since_epoch.as_secs().hash(&mut hasher);
+        since_epoch.subsec_nanos().hash(&mut hasher);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino().hash(&mut hasher);
+        metadata.ctime().hash(&mut hasher);
+        metadata.ctime_nsec().hash(&mut hasher);
+    }
+    Some((metadata.len(), hasher.finish()))
+}
+
 pub(crate) struct RustdocIdentity {
     pub(crate) executable: OsString,
     pub(crate) resolved_path: Option<PathBuf>,
@@ -66,8 +93,8 @@ pub(crate) struct RustdocIdentity {
 impl RustdocIdentity {
     pub(crate) fn probe(manifest: &Path, configuration: &CargoConfig) -> Self {
         let executable = crate::compiler::rustdoc_executable(manifest, configuration);
-        let resolved_path = rustdoc_path(manifest, Path::new(&executable));
-        let file_fingerprint = resolved_path.as_deref().and_then(file_fingerprint);
+        let resolved_path = resolve_executable(manifest, Path::new(&executable));
+        let file_fingerprint = resolved_path.as_deref().and_then(executable_fingerprint);
         let version_stdout = Command::new(&executable)
             .current_dir(manifest.parent().expect("manifest has a parent"))
             .arg("-vV")
@@ -84,7 +111,7 @@ impl RustdocIdentity {
     }
 }
 
-fn rustdoc_path(manifest: &Path, executable: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_executable(manifest: &Path, executable: &Path) -> Option<PathBuf> {
     let cwd = manifest.parent()?;
     if executable.components().count() > 1 {
         return Some(cwd.join(executable));
@@ -105,6 +132,368 @@ fn rustdoc_path(manifest: &Path, executable: &Path) -> Option<PathBuf> {
             #[cfg(not(unix))]
             path.is_file()
         })
+}
+
+pub(crate) fn collect_response_files<'a>(
+    directories: impl Iterator<Item = &'a Path> + Clone,
+    configuration: &CargoConfig,
+    target_flags: &[(OsString, OsString)],
+) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    let mut collect_argument = |flag: &str| {
+        if let Some(file) = flag.strip_prefix('@') {
+            for file in std::iter::once(file).chain(file.strip_prefix("shell:")) {
+                if Path::new(file).is_absolute() {
+                    paths.insert(PathBuf::from(file));
+                } else {
+                    paths.extend(directories.clone().map(|dir| dir.join(file)));
+                }
+            }
+        }
+    };
+    for (name, separator) in [
+        ("CARGO_ENCODED_RUSTFLAGS", '\x1f'),
+        ("RUSTFLAGS", ' '),
+        ("CARGO_BUILD_RUSTFLAGS", ' '),
+        ("CARGO_ENCODED_RUSTDOCFLAGS", '\x1f'),
+        ("RUSTDOCFLAGS", ' '),
+        ("CARGO_BUILD_RUSTDOCFLAGS", ' '),
+    ] {
+        if let Ok(flags) = std::env::var(name) {
+            flags.split(separator).for_each(&mut collect_argument);
+        }
+    }
+    for (_, flags) in target_flags {
+        flags
+            .to_string_lossy()
+            .split(' ')
+            .for_each(&mut collect_argument);
+    }
+    for file in &configuration.files {
+        let table = &file.table;
+        let build = table.get("build").into_iter();
+        let targets = table
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|table| table.values());
+        for flags in build
+            .chain(targets)
+            .flat_map(|table| [table.get("rustflags"), table.get("rustdocflags")])
+            .flatten()
+        {
+            if let Some(flags) = flags.as_str() {
+                flags.split(' ').for_each(&mut collect_argument);
+            } else if let Some(flags) = flags.as_array() {
+                flags
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .for_each(&mut collect_argument);
+            }
+        }
+    }
+    paths
+}
+
+pub(crate) fn target_flag_env_vars() -> Vec<(OsString, OsString)> {
+    let mut target_flags = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CARGO_TARGET_")
+                && (name.ends_with("_RUSTFLAGS") || name.ends_with("_RUSTDOCFLAGS"))
+        })
+        .collect::<Vec<_>>();
+    target_flags.sort();
+    target_flags
+}
+
+pub(crate) fn hash_rustc_executables(
+    manifest: &Path,
+    configuration: &CargoConfig,
+    hasher: &mut impl Hasher,
+) {
+    let executables = crate::compiler::rustc_executables(manifest, configuration);
+    executables.len().hash(hasher);
+    for executable in executables {
+        executable.hash(hasher);
+        let resolved = resolve_executable(manifest, Path::new(&executable));
+        resolved.hash(hasher);
+        resolved
+            .as_deref()
+            .and_then(executable_fingerprint)
+            .hash(hasher);
+    }
+}
+
+pub(crate) struct SessionCacheKey {
+    path: PathBuf,
+}
+
+pub(crate) struct CachedWave1 {
+    pub(crate) metadata: Metadata,
+    pub(crate) raw_tree: String,
+    pub(crate) target_platform: TargetPlatform,
+    pub(crate) rustc_version: String,
+    pub(crate) host_platform: TargetPlatform,
+}
+
+const SESSION_CACHE_MAGIC: &[u8; 9] = b"EXCRASES1";
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn session_cache_key(
+    manifest: &Path,
+    base: &Metadata,
+    selected: &Package,
+    target: Option<&str>,
+    include_dev: bool,
+    feature_selection: &FeatureSelection,
+    metadata_features: &FeatureSelection,
+    resolver_version: &str,
+    targeted: bool,
+    config: &CargoConfig,
+    compiler: &Context,
+    rustdoc: &RustdocIdentity,
+) -> Option<SessionCacheKey> {
+    let configured_lockfile = configured_lockfile(manifest, config).ok()?;
+    let lockfile = configured_lockfile
+        .unwrap_or_else(|| base.workspace_root.join("Cargo.lock").into_std_path_buf());
+    if !lockfile.is_file() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (env!("CARGO_PKG_VERSION"), "session-v1").hash(&mut hasher);
+    manifest.hash(&mut hasher);
+    selected.manifest_path.hash(&mut hasher);
+    package_spec(selected).hash(&mut hasher);
+    target.hash(&mut hasher);
+    include_dev.hash(&mut hasher);
+    feature_selection.hash(&mut hasher);
+    metadata_features.hash(&mut hasher);
+    resolver_version.hash(&mut hasher);
+    targeted.hash(&mut hasher);
+    base.target_directory.hash(&mut hasher);
+    lockfile.hash(&mut hasher);
+    if !hash_file(&lockfile, &mut hasher) {
+        return None;
+    }
+    let workspace_manifest = base.workspace_root.join("Cargo.toml").into_std_path_buf();
+    workspace_manifest.hash(&mut hasher);
+    if !hash_file(&workspace_manifest, &mut hasher) {
+        return None;
+    }
+    let mut member_manifests = base
+        .packages
+        .iter()
+        .map(|package| package.manifest_path.as_std_path())
+        .collect::<Vec<_>>();
+    member_manifests.sort();
+    member_manifests.dedup();
+    member_manifests.len().hash(&mut hasher);
+    for path in &member_manifests {
+        path.hash(&mut hasher);
+        if !hash_file(path, &mut hasher) {
+            return None;
+        }
+    }
+    config.hash_contents(&mut hasher);
+    compiler.hash(&mut hasher);
+    rustdoc.executable.hash(&mut hasher);
+    rustdoc.resolved_path.hash(&mut hasher);
+    rustdoc.file_fingerprint.hash(&mut hasher);
+    rustdoc.version_stdout.hash(&mut hasher);
+    hash_rustc_executables(manifest, config, &mut hasher);
+    if let Some(dir) = manifest.parent() {
+        for ancestor in dir.ancestors() {
+            for name in ["rust-toolchain.toml", "rust-toolchain"] {
+                let path = ancestor.join(name);
+                if path.is_file() {
+                    path.hash(&mut hasher);
+                    hash_file(&path, &mut hasher);
+                }
+            }
+        }
+    }
+    let mut env_vars = std::env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CARGO_")
+                || name.starts_with("RUST")
+                || name == "PATH"
+                || name == "HOME"
+        })
+        .collect::<Vec<_>>();
+    env_vars.sort();
+    env_vars.hash(&mut hasher);
+    let target_flags = target_flag_env_vars();
+    let dirs = [
+        manifest.parent().expect("manifest has a parent"),
+        selected
+            .manifest_path
+            .parent()
+            .expect("manifest has a parent")
+            .as_std_path(),
+    ];
+    for response in collect_response_files(dirs.into_iter(), config, &target_flags) {
+        response.hash(&mut hasher);
+        hash_file(&response, &mut hasher);
+    }
+    let cache_dir = base.target_directory.join("excra").into_std_path_buf();
+    let path = cache_dir.join(format!("session-{:016x}.bin", hasher.finish()));
+    Some(SessionCacheKey { path })
+}
+
+impl SessionCacheKey {
+    pub(crate) fn load(&self, targeted: bool) -> Option<CachedWave1> {
+        let mut file = fs::File::open(&self.path).ok()?;
+        let mut magic = [0u8; 9];
+        file.read_exact(&mut magic).ok()?;
+        if &magic != SESSION_CACHE_MAGIC {
+            return None;
+        }
+        let watched_files: Vec<(PathBuf, Option<(u64, u64)>)> =
+            serde_json::from_slice(&read_frame(&mut file)?).ok()?;
+        let watched_existence: Vec<(PathBuf, bool)> =
+            serde_json::from_slice(&read_frame(&mut file)?).ok()?;
+        let watched_dirs: Vec<(PathBuf, Vec<String>)> =
+            serde_json::from_slice(&read_frame(&mut file)?).ok()?;
+        for (path, expected) in watched_files {
+            if file_fingerprint(&path) != expected {
+                return None;
+            }
+        }
+        for (path, expected) in watched_existence {
+            if path.is_file() != expected {
+                return None;
+            }
+        }
+        for (dir, expected) in watched_dirs {
+            if sorted_dir_entries(&dir) != expected {
+                return None;
+            }
+        }
+        let metadata: Metadata = serde_json::from_slice(&read_frame(&mut file)?).ok()?;
+        let raw_tree = String::from_utf8(read_frame(&mut file)?).ok()?;
+        let target_probe = String::from_utf8(read_frame(&mut file)?).ok()?;
+        let rustc_version = String::from_utf8(read_frame(&mut file)?).ok()?;
+        let host_probe = String::from_utf8(read_frame(&mut file)?).ok()?;
+        let target_platform = parse_platform(&target_probe).ok()?;
+        let host_platform = if targeted {
+            parse_platform(&host_probe).ok()?
+        } else {
+            target_platform.clone()
+        };
+        Some(CachedWave1 {
+            metadata,
+            raw_tree,
+            target_platform,
+            rustc_version,
+            host_platform,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save(
+        &self,
+        manifest: &Path,
+        config: &CargoConfig,
+        metadata: &Metadata,
+        raw_tree: &str,
+        target_probe: &str,
+        rustc_version: &str,
+        host_probe: Option<&str>,
+    ) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let mut watched_file_paths = BTreeSet::new();
+        let mut watched_existence = Vec::new();
+        let mut watched_dirs = Vec::new();
+        for package in &metadata.packages {
+            if package.source.is_some() {
+                continue;
+            }
+            let manifest_path = package.manifest_path.as_std_path();
+            watched_file_paths.insert(manifest_path.to_path_buf());
+            if let Some(dir) = manifest_path.parent() {
+                for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
+                    let path = dir.join(rel);
+                    watched_existence.push((path.clone(), path.is_file()));
+                }
+                let bin_dir = dir.join("src/bin");
+                watched_dirs.push((bin_dir.clone(), sorted_dir_entries(&bin_dir)));
+            }
+            for target in &package.targets {
+                let path = target.src_path.as_std_path();
+                watched_existence.push((path.to_path_buf(), path.is_file()));
+            }
+        }
+        let target_flags = target_flag_env_vars();
+        let dirs = std::iter::once(manifest.parent().expect("manifest has a parent")).chain(
+            metadata
+                .packages
+                .iter()
+                .filter_map(|package| package.manifest_path.parent().map(|dir| dir.as_std_path())),
+        );
+        watched_file_paths.extend(collect_response_files(dirs, config, &target_flags));
+        let watched_files = watched_file_paths
+            .into_iter()
+            .map(|path| {
+                let fp = file_fingerprint(&path);
+                (path, fp)
+            })
+            .collect::<Vec<_>>();
+        let (Ok(f0), Ok(f1), Ok(f2), Ok(f3)) = (
+            serde_json::to_vec(&watched_files),
+            serde_json::to_vec(&watched_existence),
+            serde_json::to_vec(&watched_dirs),
+            serde_json::to_vec(metadata),
+        ) else {
+            return;
+        };
+        let _ = crate::rustdoc_html::atomic_write(&self.path, |file| {
+            file.write_all(SESSION_CACHE_MAGIC)?;
+            write_frame(file, &f0)?;
+            write_frame(file, &f1)?;
+            write_frame(file, &f2)?;
+            write_frame(file, &f3)?;
+            write_frame(file, raw_tree.as_bytes())?;
+            write_frame(file, target_probe.as_bytes())?;
+            write_frame(file, rustc_version.as_bytes())?;
+            write_frame(file, host_probe.unwrap_or_default().as_bytes())
+        });
+    }
+}
+
+fn read_frame(file: &mut fs::File) -> Option<Vec<u8>> {
+    let mut len_bytes = [0u8; 8];
+    file.read_exact(&mut len_bytes).ok()?;
+    let len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
+    if len > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn write_frame(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    file.write_all(bytes)
+}
+
+fn sorted_dir_entries(dir: &Path) -> Vec<String> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = read_dir
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }
 
 pub(crate) struct CargoSession {
@@ -222,6 +611,26 @@ impl CargoConfig {
             file.raw.hash(hasher);
         }
     }
+
+    pub(crate) fn has_source_replacement(&self) -> bool {
+        let env_replaced = std::env::vars_os().any(|(name, _)| {
+            let name = name.to_string_lossy();
+            name.starts_with("CARGO_SOURCE_")
+                && (name.ends_with("_DIRECTORY") || name.ends_with("_LOCAL_REGISTRY"))
+        });
+        env_replaced
+            || self.files.iter().any(|file| {
+                file.table
+                    .get("source")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|sources| {
+                        sources.values().any(|entry| {
+                            entry.get("directory").is_some()
+                                || entry.get("local-registry").is_some()
+                        })
+                    })
+            })
+    }
 }
 
 fn cargo_version(manifest: &Path) -> Result<((u64, u64), bool), String> {
@@ -285,18 +694,32 @@ impl TargetPlatform {
     }
 }
 
+pub(crate) fn raw_platform_in(
+    manifest: &Path,
+    target_directory: &Path,
+    target: Option<&str>,
+    context: &Context,
+) -> Result<String, String> {
+    probe(
+        manifest,
+        target_directory,
+        target,
+        context,
+        &["--print", "cfg", "--print", "target-libdir"],
+    )
+}
+
 pub(crate) fn platform_in(
     manifest: &Path,
     target_directory: &Path,
     target: Option<&str>,
     context: &Context,
 ) -> Result<TargetPlatform, String> {
-    parse_platform(&probe(
+    parse_platform(&raw_platform_in(
         manifest,
         target_directory,
         target,
         context,
-        &["--print", "cfg", "--print", "target-libdir"],
     )?)
 }
 
@@ -320,19 +743,23 @@ pub(crate) fn compiler_version_in(
     )
 }
 
-pub(crate) fn host_platform_in(
+pub(crate) fn raw_host_platform_in(
     manifest: &Path,
     target_directory: &Path,
     rustc_version: &str,
-) -> Result<TargetPlatform, String> {
+) -> Result<String, String> {
     let host = reported_host(rustc_version)?;
-    parse_platform(&probe(
+    probe(
         manifest,
         target_directory,
         Some(host),
         &Context::without_target_flags(),
         &["--print", "cfg", "--print", "target-libdir"],
-    )?)
+    )
+}
+
+pub(crate) fn parse_platform_output(output: &str) -> Result<TargetPlatform, String> {
+    parse_platform(output)
 }
 
 pub(crate) fn targeted(target: Option<&str>, configuration: &CargoConfig) -> bool {

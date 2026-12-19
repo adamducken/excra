@@ -13,8 +13,11 @@ excra 'use syn::{parse_file, File};' --root /path/to/project
 ```
 
 Use dependency renames as imported by the consumer. Nested braces, renames,
-module imports, raw identifiers, and public re-exports with rustdoc HTML pages
-in the requested crate are supported. Variant queries return the containing enum's page.
+module imports, raw identifiers, disjoint-namespace items (such as a trait and
+derive macro with the same name), public re-exports inside the requested crate,
+and named external facade re-exports are supported. Variant queries return the
+containing enum's page. Mixed concrete-and-glob brace imports resolve their
+concrete items and note skipped glob arms on stderr.
 
 ## Match Cargo selection
 
@@ -62,14 +65,16 @@ Markdown. Cargo progress appears on stderr.
 
 ## Scope and failures
 
-- Query direct external dependencies. Glob imports, local paths, and
+- Query direct external dependencies. Pure glob imports, local paths, and
   `std`/`core`/`alloc` are unsupported.
 - Public pages follow rustdoc semantics, including `cfg(doc)`; output is not
   checked against a separate compiler expansion.
 - Hidden items without public HTML pages are unavailable. Enum variants share
   their parent enum's Markdown.
-- External module re-exports without a page in the requested crate are unavailable.
-- Ambiguous names are errors.
+- Named external re-exports of Cargo-resolved dependencies are followed lazily
+  across crates; unresolvable external re-exports (e.g. `std`) are unavailable.
+- Same-namespace ambiguous names are errors; disjoint namespaces (e.g. trait +
+  derive macro) return all matched pages.
 - Non-inlined glob re-exports are unavailable when source inspection cannot
   rule out shadowing, including unknown attributes, expansions, conditional
   selection, or missing source.

@@ -175,7 +175,7 @@ fn dependency_kind_order(kind: DependencyKind) -> u8 {
     }
 }
 
-fn is_rust_library_crate(crate_name: &str) -> bool {
+pub(crate) fn is_rust_library_crate(crate_name: &str) -> bool {
     matches!(
         crate::imports::identifier_key(crate_name).as_ref(),
         "std" | "core" | "alloc"

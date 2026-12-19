@@ -244,10 +244,23 @@ fn modules_raw_identifiers_reexports_and_variants_follow_html() {
         assert!(report.contains(text), "missing {text}");
     }
     assert!(failure(query(dir.path(), "use alias::Hidden;", &[])).contains("not found"));
+    let external = success(query(dir.path(), "use alias::external::Kind;", &[]));
     assert!(
-        failure(query(dir.path(), "use alias::external::Kind;", &[]))
-            .contains("re-export for 'external' has no link")
+        external.contains("re-exported from: inner 0.1.0"),
+        "{external}"
     );
+    assert!(external.contains("pub enum Kind"), "{external}");
+    assert!(external.contains("First choice."), "{external}");
+    assert!(
+        paths(&external, "source: ")[0].ends_with("inner/enum.Kind.html"),
+        "{external}"
+    );
+    let external_root = success(query(dir.path(), "use alias::external::{self};", &[]));
+    assert!(
+        paths(&external_root, "source: ")[0].ends_with("inner/index.html"),
+        "{external_root}"
+    );
+    assert!(failure(query(dir.path(), "use alias::external::Missing;", &[])).contains("not found"));
     assert!(failure(query(dir.path(), "use alias::nested::Missing;", &[])).contains("not found"));
 }
 
@@ -1733,8 +1746,22 @@ fn bad_imports_missing_packages_and_cargo_errors_are_explicit() {
         failure(query(dir.path(), "use inner::Kind;", &[])).contains("not a direct dependency")
     );
     assert!(failure(query(dir.path(), "use alias::*;", &[])).contains("glob imports"));
+    let mixed_glob = query(dir.path(), "use alias::{Record, nested::*};", &[]);
+    let mixed_glob_stderr = String::from_utf8_lossy(&mixed_glob.stderr).into_owned();
+    let mixed_glob_report = success(mixed_glob);
+    assert!(
+        mixed_glob_report.contains("pub struct Record"),
+        "{mixed_glob_report}"
+    );
+    assert!(
+        mixed_glob_stderr.contains("skipped glob import 'alias::nested::*'"),
+        "{mixed_glob_stderr}"
+    );
     assert!(failure(query(dir.path(), "use std::fmt::Debug;", &[])).contains("standard library"));
-    assert!(failure(query(dir.path(), "use alias::Mixed;", &[])).contains("ambiguous"));
+    let mixed = success(query(dir.path(), "use alias::Mixed;", &[]));
+    assert_eq!(paths(&mixed, "source: ").len(), 2, "{mixed}");
+    assert!(mixed.contains("pub struct Mixed"), "{mixed}");
+    assert!(mixed.contains("macro_rules! Mixed"), "{mixed}");
     assert!(
         failure(query(dir.path(), "use alias::Record;", &["--bad"])).contains("unknown argument")
     );
@@ -2071,7 +2098,7 @@ fn unavailable_globs_do_not_block_independent_local_bindings() {
                 source + "\npub mod values { pub fn Local() {} }\n#[doc(no_inline)] pub use values::*;",
             )
             .unwrap();
-            assert!(failure(query(root, "use alias::Local;", &[])).contains("ambiguous"));
+            assert!(failure(query(root, "use alias::Local;", &[])).contains("unavailable"));
         }
     }
 }
@@ -2101,10 +2128,118 @@ fn unlinked_reexports_cannot_hide_competing_definitions() {
         "pub struct Item { pub field: u8 }\n#[doc(no_inline)] pub use inner::Item;",
     )
     .unwrap();
+    let both = success(query(root, "use alias::Item;", &[]));
+    assert_eq!(paths(&both, "source: ").len(), 2, "{both}");
+    assert!(both.contains("pub struct Item"), "{both}");
+    assert!(both.contains("pub fn Item()"), "{both}");
+
+    // Same-namespace conflict across crates via globs must remain ambiguous.
+    fs::write(
+        &api,
+        "pub mod local { pub struct Item; }\n\
+         pub mod ext { #[doc(no_inline)] pub use inner::Item; }\n\
+         #[doc(no_inline)] pub use local::*;\n\
+         #[doc(no_inline)] pub use ext::*;",
+    )
+    .unwrap();
+    assert!(failure(query(root, "use alias::Item;", &[])).contains("ambiguous"));
+
+    // Unresolvable external re-exports (like std) still fail and cannot hide competing items.
+    fs::write(
+        &api,
+        "pub struct Item { pub field: u8 }\n#[doc(no_inline)] pub use std::fmt::write as Item;",
+    )
+    .unwrap();
     let error = failure(query(root, "use alias::Item;", &[]));
     assert!(
-        error.contains("re-export for 'Item' has no link"),
+        error.contains("has no link") || error.contains("unavailable"),
         "{error}"
+    );
+}
+
+#[test]
+fn facade_crates_traverse_multihop_extern_crate_and_html_root_url_reexports() {
+    let dir = project();
+    let root = dir.path();
+    member(
+        root,
+        "leaf",
+        "[package]\nname = \"leaf\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+        "#![doc(html_root_url = \"https://example.invalid/leaf/\")]\n/// Deep leaf type.\npub struct Deep { pub x: u8 }\n",
+    );
+    fs::write(
+        root.join("inner/Cargo.toml"),
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("inner/src/lib.rs"),
+        "#![doc(html_root_url = \"https://example.invalid/inner/\")]\npub use ::leaf as deep;\npub struct InnerOnly;\npub struct Secret { pub from_external: u8 }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+pub use ::inner as component;
+pub extern crate inner as extern_inner;
+#[doc(no_inline)]
+pub use std::fmt as std_fmt;
+pub mod local_shadow {
+    pub mod inner {
+        pub struct Secret { pub from_local: u16 }
+    }
+    #[doc(no_inline)]
+    pub use inner::Secret;
+    #[doc(hidden)]
+    pub use inner::Secret as HiddenSecret;
+}
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let deep = success(query(root, "use alias::component::deep::Deep;", &[]));
+    assert!(deep.contains("re-exported from: leaf 0.2.0"), "{deep}");
+    assert!(deep.contains("Deep leaf type."), "{deep}");
+    assert!(
+        paths(&deep, "source: ")[0].ends_with("leaf/struct.Deep.html"),
+        "{deep}"
+    );
+
+    let via_extern = success(query(root, "use alias::extern_inner::InnerOnly;", &[]));
+    assert!(
+        via_extern.contains("re-exported from: inner 0.1.0"),
+        "{via_extern}"
+    );
+    assert!(via_extern.contains("pub struct InnerOnly"), "{via_extern}");
+
+    let bare_root = success(query(root, "use alias::component;", &[]));
+    assert!(
+        paths(&bare_root, "source: ")[0].ends_with("inner/index.html"),
+        "{bare_root}"
+    );
+
+    // std re-exports still fail cleanly with no link / unavailable.
+    let std_err = failure(query(root, "use alias::std_fmt::Debug;", &[]));
+    assert!(
+        std_err.contains("has no link") || std_err.contains("unavailable"),
+        "{std_err}"
+    );
+
+    // Local module named `inner` must resolve locally and never jump to external `inner::Secret`.
+    let local_secret = success(query(root, "use alias::local_shadow::Secret;", &[]));
+    assert!(
+        local_secret.contains("pub from_local: u16"),
+        "{local_secret}"
+    );
+    assert!(!local_secret.contains("from_external"), "{local_secret}");
+    assert!(
+        failure(query(root, "use alias::local_shadow::HiddenSecret;", &[])).contains("not found")
     );
 }
 
@@ -2163,12 +2298,35 @@ fn omitted_private_globs_do_not_block_direct_declarations() {
     let root = dir.path();
     fs::write(
         root.join("api/src/lib.rs"),
-        "use std::fmt::*; pub struct Api; pub fn example() {}",
+        r#"
+use std::fmt::*;
+mod types {
+    macro_rules! dummy { () => { pub struct Other; }; }
+    dummy!();
+}
+use crate::types::*;
+macro_rules! make_root {
+    ($name:ident) => {
+        pub struct $name(pub u8);
+    };
+}
+make_root!(Generated);
+#[cfg_attr(all(), allow(dead_code))]
+pub struct Attributed;
+pub struct Api;
+pub fn example() {}
+"#,
     )
     .unwrap();
-    let report = success(query(root, "use alias::{Api, example};", &[]));
+    let report = success(query(
+        root,
+        "use alias::{Api, example, Generated, Attributed};",
+        &[],
+    ));
     assert!(report.contains("pub struct Api"), "{report}");
     assert!(report.contains("pub fn example()"), "{report}");
+    assert!(report.contains("pub struct Generated(pub u8)"), "{report}");
+    assert!(report.contains("pub struct Attributed"), "{report}");
 }
 
 #[test]
@@ -2356,11 +2514,13 @@ pub mod Shared { pub struct Nested; }
         assert!(report.contains(text), "missing {text}: {report}");
     }
     assert!(!report.contains("pub from_glob"), "{report}");
-    for import in ["use alias::Clash;", "use alias::Shared;"] {
-        let output = query(dir.path(), import, &[]);
-        assert_eq!(output.status.code(), Some(2), "{import}: {output:?}");
-        assert!(failure(output).contains("ambiguous"));
-    }
+    let clash = query(dir.path(), "use alias::Clash;", &[]);
+    assert_eq!(clash.status.code(), Some(2), "use alias::Clash;: {clash:?}");
+    assert!(failure(clash).contains("ambiguous"));
+    let shared = success(query(dir.path(), "use alias::Shared;", &[]));
+    assert_eq!(paths(&shared, "source: ").len(), 2, "{shared}");
+    assert!(shared.contains("# Module Shared"), "{shared}");
+    assert!(shared.contains("macro_rules! exported"), "{shared}");
     assert!(failure(query(dir.path(), "use alias::Missing;", &[])).contains("not found"));
     assert!(failure(query(dir.path(), "use alias::*;", &[])).contains("glob imports"));
 }
@@ -2911,11 +3071,14 @@ pub struct Namespace;
         "same_line::Same",
         "same_line::same",
         "Variant",
-        "Namespace",
     ] {
         let error = failure(query(root, &format!("use alias::{name};"), &[]));
         assert!(error.contains("ambiguous"), "{name}: {error}");
     }
+    let namespace = success(query(root, "use alias::Namespace;", &[]));
+    assert_eq!(paths(&namespace, "source: ").len(), 2, "{namespace}");
+    assert!(namespace.contains("pub struct Namespace"), "{namespace}");
+    assert!(namespace.contains("macro_rules! Namespace"), "{namespace}");
 }
 
 #[test]
@@ -3143,11 +3306,19 @@ pub mod b {{ #[doc(inline)] pub use crate::{origin}::nested as Alias; }}
         assert_eq!(paths(&report, "source: ").len(), 1, "{imports}: {report}");
         assert!(report.contains("# Module"), "{imports}: {report}");
         if imports.contains("values") {
-            let error = failure(query(root, "use alias::Alias;", &[]));
-            assert!(
-                error.contains("ambiguous") || error.contains("no available rustdoc HTML page"),
-                "{imports}: {error}"
-            );
+            let output = query(root, "use alias::Alias;", &[]);
+            if output.status.success() {
+                let report = success(output);
+                assert_eq!(paths(&report, "source: ").len(), 2, "{imports}: {report}");
+                assert!(report.contains("# Module"), "{imports}: {report}");
+                assert!(report.contains("pub fn"), "{imports}: {report}");
+            } else {
+                let error = failure(output);
+                assert!(
+                    error.contains("ambiguous") || error.contains("no available rustdoc HTML page"),
+                    "{imports}: {error}"
+                );
+            }
         }
     }
     fs::write(
@@ -4013,6 +4184,7 @@ pub enum E {
         "use alias::{Unit, Tuple, NamedUnit, UnitVariant, TupleVariant};",
         &[],
     ));
+    assert_eq!(paths(&report, "source: ").len(), 5, "{report}");
     assert!(report.contains("pub struct Unit"), "{report}");
     assert!(report.contains("pub struct Tuple"), "{report}");
     assert!(report.contains("pub enum E"), "{report}");
@@ -4025,8 +4197,12 @@ pub enum E {
         "DeprecatedRecord",
         "r#type",
     ] {
-        let error = failure(query(dir.path(), &format!("use alias::{name};"), &[]));
-        assert!(error.contains("ambiguous"), "{name}: {error}");
+        let report = success(query(dir.path(), &format!("use alias::{name};"), &[]));
+        assert_eq!(paths(&report, "source: ").len(), 2, "{name}: {report}");
+        assert!(
+            report.contains("pub fn") || report.contains("pub struct Combined(pub u8)"),
+            "{name}: {report}"
+        );
     }
 }
 
@@ -4073,16 +4249,35 @@ fn tuple_constructor_shadowing_respects_the_importing_scope() {
                     .output()
                     .unwrap(),
             );
-            let output = query(root, "use alias::Item;", &[]);
+            let report = success(query(root, "use alias::Item;", &[]));
             if accessible {
-                let report = success(output);
+                assert_eq!(
+                    paths(&report, "source: ").len(),
+                    1,
+                    "{fields}/{inline}: {report}"
+                );
                 assert!(
                     report.contains("pub struct Item"),
                     "{fields}/{inline}: {report}"
                 );
+                assert!(
+                    !report.contains("pub fn Item()"),
+                    "{fields}/{inline}: {report}"
+                );
             } else {
-                let error = failure(output);
-                assert!(error.contains("ambiguous"), "{fields}/{inline}: {error}");
+                assert_eq!(
+                    paths(&report, "source: ").len(),
+                    2,
+                    "{fields}/{inline}: {report}"
+                );
+                assert!(
+                    report.contains("pub struct Item"),
+                    "{fields}/{inline}: {report}"
+                );
+                assert!(
+                    report.contains("pub fn Item()"),
+                    "{fields}/{inline}: {report}"
+                );
             }
             for scope in ["types", "types::child"] {
                 let report = success(query(root, &format!("use alias::{scope}::Item;"), &[]));
@@ -4182,14 +4377,16 @@ pub mod original { pub enum Mixed { Variant } }
         .unwrap();
     assert!(checked.status.success(), "{checked:?}");
     for name in ["Mixed", "OnlyMacroAndType"] {
-        assert!(
-            failure(query(dir.path(), &format!("use alias::{name};"), &[])).contains("ambiguous")
-        );
+        let both = success(query(dir.path(), &format!("use alias::{name};"), &[]));
+        assert_eq!(paths(&both, "source: ").len(), 2, "{name}: {both}");
+        assert!(both.contains("pub enum Mixed"), "{name}: {both}");
+        assert!(both.contains("macro_rules! Mixed"), "{name}: {both}");
         let report = success(query(
             dir.path(),
             &format!("use alias::{name}::{{self}};"),
             &[],
         ));
+        assert_eq!(paths(&report, "source: ").len(), 1, "{name}: {report}");
         assert!(report.contains("pub enum Mixed"));
     }
     assert!(success(query(dir.path(), "use alias::OnlyMacro;", &[])).contains("macro_rules! make"));
@@ -5506,7 +5703,100 @@ pub mod c { pub use crate::other::item::{self}; pub use crate::values::*; }
     assert!(pages[0].ends_with("other/item/index.html"));
     assert_eq!(pages[0], pages[1]);
     assert!(pages[2].ends_with("other/item/struct.Inner.html"));
-    assert!(failure(query(dir.path(), "alias::c::item", &[])).contains("ambiguous"));
+    let both = success(query(dir.path(), "alias::c::item", &[]));
+    let both_pages = paths(&both, "source: ");
+    assert_eq!(both_pages.len(), 2, "{both}");
+    assert!(both_pages[0].ends_with("other/item/index.html"), "{both}");
+    assert!(both_pages[1].ends_with("values/fn.item.html"), "{both}");
+}
+
+#[test]
+fn disjoint_namespace_trait_and_derive_macro_return_both_pages() {
+    let dir = project();
+    let root = dir.path();
+    member(
+        root,
+        "api-derive",
+        r#"
+[package]
+name = "api-derive"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+"#,
+        r#"
+extern crate proc_macro;
+use proc_macro::TokenStream;
+/// Derive macro for `Zeroize`.
+#[proc_macro_derive(Zeroize)]
+pub fn derive_zeroize(_input: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
+"#,
+    );
+    fs::write(
+        root.join("api/Cargo.toml"),
+        r#"
+[package]
+name = "api"
+version = "1.2.3"
+edition = "2024"
+[dependencies]
+inner = { path = "../inner" }
+api-derive = { path = "../api-derive" }
+[features]
+default = ["off"]
+off = []
+base = []
+extra = []
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+/// Trait for scrubbing memory.
+pub trait Zeroize {
+    fn zeroize(&mut self);
+}
+pub use api_derive::Zeroize;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/lib.rs"),
+        "use alias::Zeroize;\n#[derive(Zeroize)]\npub struct Secret;\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--locked", "--package", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let report = success(query(root, "use alias::Zeroize;", &[]));
+    let found = paths(&report, "source: ");
+    assert_eq!(found.len(), 2, "{report}");
+    assert!(found[0].ends_with("trait.Zeroize.html"), "{report}");
+    assert!(found[1].ends_with("derive.Zeroize.html"), "{report}");
+    assert!(report.contains("Trait for scrubbing memory."), "{report}");
+    assert!(report.contains("Derive macro for `Zeroize`."), "{report}");
+    let trait_only = success(query(root, "use alias::Zeroize::{self};", &[]));
+    let trait_pages = paths(&trait_only, "source: ");
+    assert_eq!(trait_pages.len(), 1, "{trait_only}");
+    assert!(
+        trait_pages[0].ends_with("trait.Zeroize.html"),
+        "{trait_only}"
+    );
 }
 
 #[test]
@@ -5545,4 +5835,204 @@ fn unrelated_lockfile_changes_reuse_cached_documentation() {
     assert!(!stderr.contains("Documenting api"), "{stderr}");
     let second_report = success(second);
     assert_eq!(paths(&second_report, "source: ")[0], first_pages[0]);
+}
+
+#[test]
+fn session_cache_reuses_resolution_and_invalidates_on_watched_changes() {
+    let dir = project();
+    let root = dir.path();
+    let find_sessions = || {
+        let mut sessions = fs::read_dir(root.join("target/excra"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("session-") && name.ends_with(".bin"))
+            })
+            .collect::<Vec<_>>();
+        sessions.sort();
+        sessions
+    };
+
+    let first = success(query(root, "use alias::Record;", &[]));
+    assert!(first.contains("pub struct Record"), "{first}");
+    let sessions = find_sessions();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let session_file = sessions[0].clone();
+    let saved_bytes = fs::read(&session_file).unwrap();
+    assert!(saved_bytes.starts_with(b"EXCRASES1"));
+
+    // Warm query reuses the exact session file without rewriting it.
+    let second = success(query(root, "use alias::Worker;", &[]));
+    assert!(second.contains("pub trait Worker"), "{second}");
+    assert_eq!(find_sessions(), vec![session_file.clone()]);
+
+    // Corrupting the session file gracefully falls back to Wave 1 and repairs it.
+    fs::write(&session_file, b"CORRUPT").unwrap();
+    let repaired = success(query(root, "use alias::Number;", &[]));
+    assert!(repaired.contains("pub type Number"), "{repaired}");
+    assert!(fs::read(&session_file).unwrap().starts_with(b"EXCRASES1"));
+
+    // Editing an excluded path dependency's Cargo.toml invalidates the watched file list.
+    let api_manifest = root.join("api/Cargo.toml");
+    let updated_manifest = fs::read_to_string(&api_manifest)
+        .unwrap()
+        .replace("base = []", "base = [\"extra\"]");
+    fs::write(&api_manifest, updated_manifest).unwrap();
+    let after_dep_edit = success(query(root, "use alias::Extra;", &[]));
+    assert!(
+        after_dep_edit.contains("pub struct Extra"),
+        "{after_dep_edit}"
+    );
+
+    // Adding a binary target in src/bin invalidates watched_dirs.
+    fs::create_dir_all(root.join("app/src/bin")).unwrap();
+    fs::write(root.join("app/src/bin/tool.rs"), "fn main() {}\n").unwrap();
+    let after_bin = success(query(root, "use alias::Record;", &[]));
+    assert!(after_bin.contains("pub struct Record"), "{after_bin}");
+}
+
+#[test]
+fn immutable_git_dependency_skips_warm_cargo_doc_and_recovers_if_html_removed() {
+    let dir = TempDir::new().unwrap();
+    let repository = dir.path().join("repository");
+    fs::create_dir(&repository).unwrap();
+    member(
+        &repository,
+        "git-api",
+        "[package]\nname = \"git-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "/// First item.\npub struct Alpha;\n/// Second item.\npub struct Beta;\n",
+    );
+    let crate_dir = repository.join("git-api");
+    for args in [
+        vec!["init", "--initial-branch", "main"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Excra Test",
+            "-c",
+            "user.email=excra@example.invalid",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&crate_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let url = url::Url::from_directory_path(&crate_dir).unwrap();
+    let cargo_home = dir.path().join("cargo-home");
+    let root = dir.path().join("consumer");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &root,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngit-api = {{ git = \"{url}\" }}\n"
+        ),
+        "pub use git_api::{Alpha, Beta};",
+    );
+    let checked = Command::new("cargo")
+        .args(["check", "--package", "app"])
+        .current_dir(&root)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_NET_OFFLINE", "false")
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+
+    let run_git_query = |import: &str| {
+        let mut command = query_command(&root, import, &[]);
+        command.env("CARGO_HOME", &cargo_home);
+        command.output().unwrap()
+    };
+
+    // Cold query runs cargo doc and records .doc-ready.
+    let first = run_git_query("use git_api::Alpha;");
+    let first_stderr = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(
+        first_stderr.contains("Documenting git-api"),
+        "{first_stderr}"
+    );
+    let first_report = success(first);
+    assert!(first_report.contains("First item."), "{first_report}");
+    let alpha_html = paths(&first_report, "source: ")[0].clone();
+    let index_html = alpha_html.parent().unwrap().join("index.html");
+    assert!(index_html.is_file());
+
+    // Warm query on immutable git dependency skips cargo doc completely (empty stderr).
+    let second = run_git_query("use git_api::Beta;");
+    let second_stderr = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(
+        !second_stderr.contains("Finished") && !second_stderr.contains("Documenting"),
+        "expected warm immutable query to skip cargo doc, got stderr: {second_stderr}"
+    );
+    let second_report = success(second);
+    assert!(second_report.contains("Second item."), "{second_report}");
+
+    // Removing index.html forces regeneration cleanly.
+    fs::remove_file(&index_html).unwrap();
+    let third = run_git_query("use git_api::Alpha;");
+    let third_report = success(third);
+    assert!(third_report.contains("First item."), "{third_report}");
+    assert!(index_html.is_file());
+}
+
+#[test]
+fn doc_comment_generic_tags_external_pub_use_with_globs_and_private_submodules_work() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("inner/src/lib.rs"),
+        "/// Returns Entity<Icon> or Vec<T>.\npub trait Disableable { fn disabled(&self) -> bool; }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("api/src/button")).unwrap();
+    fs::write(
+        root.join("api/src/button/mod.rs"),
+        "mod button;\nmod button_icon;\npub use button::*;\npub(crate) use button_icon::*;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/button/button.rs"),
+        "/// Returns Entity<Button> without backticks.\npub struct Button;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/button/button_icon.rs"),
+        "pub struct ButtonIcon;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+pub mod button;
+pub mod theme {
+    pub struct Theme;
+}
+pub use inner::Disableable;
+#[doc(no_inline)]
+pub use theme::*;
+"#,
+    )
+    .unwrap();
+    let report = success(query(
+        root,
+        "use alias::{Disableable, button::Button, Theme};",
+        &[],
+    ));
+    assert!(report.contains("pub trait Disableable"), "{report}");
+    assert!(report.contains("pub struct Button"), "{report}");
+    assert!(report.contains("pub struct Theme"), "{report}");
 }

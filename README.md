@@ -92,14 +92,16 @@ With no `--target`, Cargo handles its configured target.
 The isolated manifest uses its default development profile; root manifest
 profile and patch overrides are not copied.
 
-HTML, Markdown, and build artifacts remain under `target/excra/docs-*` and
-shared dependency build caches under `target/excra/build-*`, relative to
+HTML, Markdown, and build artifacts remain under `target/excra/docs-*`,
+shared dependency build caches under `target/excra/build-*`, and validated
+workspace resolution caches under `target/excra/session-*`, relative to
 Cargo's target directory. Matching crate, feature, target, closure lockfile,
-Cargo configuration, compiler, and rustdoc flag selections reuse build
-artifacts and unchanged Markdown. Other selections use separate directories.
-Each crate's cache stays locked until its requested reports have been copied
-into memory. Cargo progress is displayed on stderr. Remove `target/excra` when
-you no longer need the generated files.
+Cargo configuration, compiler, and rustdoc flag selections reuse resolution
+metadata, build artifacts, immutable external docs, and unchanged Markdown.
+Other selections use separate directories. Each crate's cache stays locked
+until its requested reports have been copied into memory. Cargo progress is
+displayed on stderr. Remove `target/excra` when you no longer need the
+generated files.
 
 Markdown files sit beside their HTML pages, keeping relative source and API
 links usable. Navigation and interface controls are omitted from Markdown.
@@ -107,15 +109,20 @@ links usable. Navigation and interface controls are omitted from Markdown.
 ## Supported scope
 
 Concrete paths, nested brace imports, renames, modules, enum variants, raw
-identifiers, and public re-exports with pages inside the requested crate are
-supported. Enum variant queries return the containing enum page. Ambiguous item
-names are reported as errors.
+identifiers, disjoint-namespace multi-item imports (such as a trait and derive
+macro sharing a name), public re-exports within the requested crate, and named
+external facade re-exports (`pub use ::other_crate as alias;` /
+`pub extern crate ...;`) are supported. Enum variant queries return the
+containing enum page. Mixed concrete-and-glob brace imports resolve their
+concrete items and report skipped glob arms on stderr. Same-namespace
+ambiguous item names are reported as errors.
 
-Glob imports, local paths (`crate`, `self`, `super`), standard-library crates
-(`std`, `core`, `alloc`), and dependencies not exposed through a direct
+Pure glob imports, local paths (`crate`, `self`, `super`), standard-library
+crates (`std`, `core`, `alloc`), and dependencies not exposed through a direct
 dependency are outside the query scope. Hidden items without a public rustdoc
-page cannot be reported. External module re-exports without a page in the
-requested crate are unavailable. Cargo failures are reported as errors.
+page cannot be reported. Unresolvable external re-exports (such as `std`
+modules without a local page) remain unavailable. Cargo failures are reported
+as errors.
 
 Output follows ordinary rustdoc semantics, including `cfg(doc)`. Excra does
 not reconstruct or validate a separate compiler-expanded API. The requested

@@ -164,6 +164,36 @@ pub(crate) fn rustdoc_executable(manifest: &Path, configuration: &CargoConfig) -
     .unwrap_or_else(|| "rustdoc".into())
 }
 
+pub(crate) fn rustc_executables(manifest: &Path, configuration: &CargoConfig) -> Vec<OsString> {
+    let mut executables = vec![
+        wrapper(
+            manifest,
+            configuration,
+            "rustc",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+        )
+        .unwrap_or_else(|| "rustc".into()),
+    ];
+    for (key, env, build_env) in [
+        (
+            "rustc-wrapper",
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+        ),
+        (
+            "rustc-workspace-wrapper",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ),
+    ] {
+        if let Some(value) = wrapper(manifest, configuration, key, env, build_env) {
+            executables.push(value);
+        }
+    }
+    executables
+}
+
 pub(crate) fn validate_documentation_html(
     command: &mut Command,
     rustdoc: &OsStr,

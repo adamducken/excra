@@ -10,6 +10,12 @@ pub(crate) struct ImportPath {
     pub(crate) self_parent: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedUse {
+    pub(crate) imports: Vec<ImportPath>,
+    pub(crate) skipped_globs: Vec<String>,
+}
+
 pub(crate) fn identifier_key(name: &str) -> Cow<'_, str> {
     let stripped = name.strip_prefix("r#").unwrap_or(name);
     if stripped.is_ascii() {
@@ -45,18 +51,35 @@ pub(crate) fn parse_use_line(line: &str) -> Result<ImportPath, String> {
     Ok(imports.remove(0))
 }
 
+#[cfg(test)]
 pub(crate) fn parse_use_lines(line: &str) -> Result<Vec<ImportPath>, String> {
+    Ok(parse_use_input(line)?.imports)
+}
+
+pub(crate) fn parse_use_input(line: &str) -> Result<ParsedUse, String> {
     let item = parse_item_use(line)?;
     if item.leading_colon.is_some() {
         return Err("absolute use paths with leading `::` are not supported".to_string());
     }
 
     let mut imports = Vec::new();
-    collect_use_tree(&item.tree, &mut Vec::new(), &mut imports)?;
+    let mut skipped_globs = Vec::new();
+    collect_use_tree(
+        &item.tree,
+        &mut Vec::new(),
+        &mut imports,
+        &mut skipped_globs,
+    )?;
     if imports.is_empty() {
+        if !skipped_globs.is_empty() {
+            return Err("glob imports are not supported".to_string());
+        }
         return Err(format!("expected external use path, got '{line}'"));
     }
-    Ok(imports)
+    Ok(ParsedUse {
+        imports,
+        skipped_globs,
+    })
 }
 
 fn parse_item_use(line: &str) -> Result<ItemUse, String> {
@@ -84,20 +107,30 @@ fn collect_use_tree(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     imports: &mut Vec<ImportPath>,
+    skipped_globs: &mut Vec<String>,
 ) -> Result<(), String> {
     match tree {
         UseTree::Path(path) => {
             prefix.push(path.ident.to_string());
-            let result = collect_use_tree(&path.tree, prefix, imports);
+            let result = collect_use_tree(&path.tree, prefix, imports, skipped_globs);
             prefix.pop();
             result
         }
         UseTree::Name(name) => emit_path(prefix, name.ident.to_string(), imports),
         UseTree::Rename(rename) => emit_path(prefix, rename.ident.to_string(), imports),
-        UseTree::Glob(_) => Err("glob imports are not supported".to_string()),
+        UseTree::Glob(_) => {
+            if prefix.is_empty() {
+                return Err("glob imports are not supported".to_string());
+            }
+            if matches!(prefix[0].as_str(), "crate" | "self" | "super") {
+                return Err("only external crate use paths are supported".to_string());
+            }
+            skipped_globs.push(format!("{}::*", prefix.join("::")));
+            Ok(())
+        }
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_use_tree(item, prefix, imports)?;
+                collect_use_tree(item, prefix, imports, skipped_globs)?;
             }
             Ok(())
         }
@@ -274,6 +307,30 @@ mod tests {
     fn rejects_glob_use() {
         let err = parse_use_line("use syn::*;").unwrap_err();
         assert_eq!(err, "glob imports are not supported");
+        let err = parse_use_input("use syn::{*, item::*};").unwrap_err();
+        assert_eq!(err, "glob imports are not supported");
+        let err = parse_use_input("use crate::*;").unwrap_err();
+        assert_eq!(err, "only external crate use paths are supported");
+    }
+
+    #[test]
+    fn resolves_concrete_items_and_records_skipped_globs_in_mixed_trees() {
+        let parsed =
+            parse_use_input("use rue_core::{channel::Link, crypto::{self, PhoneRoot}, types::*};")
+                .unwrap();
+        assert_eq!(
+            parsed
+                .imports
+                .iter()
+                .map(ImportPath::full_path)
+                .collect::<Vec<_>>(),
+            vec![
+                "rue_core::channel::Link",
+                "rue_core::crypto",
+                "rue_core::crypto::PhoneRoot",
+            ]
+        );
+        assert_eq!(parsed.skipped_globs, vec!["rue_core::types::*"]);
     }
 
     #[test]
