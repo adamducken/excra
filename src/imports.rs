@@ -6,7 +6,7 @@ use syn::{ItemUse, UseTree};
 pub(crate) struct ImportPath {
     pub(crate) crate_name: String,
     pub(crate) segments: Vec<String>,
-    pub(crate) item: String,
+    pub(crate) item: Option<String>,
     pub(crate) self_parent: bool,
 }
 
@@ -28,16 +28,17 @@ impl ImportPath {
     pub(crate) fn full_path(&self) -> String {
         let capacity = self.crate_name.len()
             + self.segments.iter().map(|s| s.len() + 2).sum::<usize>()
-            + self.item.len()
-            + 2;
+            + self.item.as_ref().map_or(0, |item| item.len() + 2);
         let mut out = String::with_capacity(capacity);
         out.push_str(&self.crate_name);
         for segment in &self.segments {
             out.push_str("::");
             out.push_str(segment);
         }
-        out.push_str("::");
-        out.push_str(&self.item);
+        if let Some(item) = &self.item {
+            out.push_str("::");
+            out.push_str(item);
+        }
         out
     }
 }
@@ -58,9 +59,6 @@ pub(crate) fn parse_use_lines(line: &str) -> Result<Vec<ImportPath>, String> {
 
 pub(crate) fn parse_use_input(line: &str) -> Result<ParsedUse, String> {
     let item = parse_item_use(line)?;
-    if item.leading_colon.is_some() {
-        return Err("absolute use paths with leading `::` are not supported".to_string());
-    }
 
     let mut imports = Vec::new();
     let mut skipped_globs = Vec::new();
@@ -100,7 +98,10 @@ fn parse_item_use(line: &str) -> Result<ItemUse, String> {
 }
 
 fn starts_like_use_item(text: &str) -> bool {
-    text.starts_with("use ") || text.starts_with("pub ") || text.starts_with("pub(")
+    text.starts_with("use ")
+        || text.starts_with("use::")
+        || text.starts_with("pub ")
+        || text.starts_with("pub(")
 }
 
 fn collect_use_tree(
@@ -141,24 +142,30 @@ fn emit_path(prefix: &[String], item: String, imports: &mut Vec<ImportPath>) -> 
     let mut parts = prefix.to_vec();
     let self_parent = item == "self";
     if self_parent {
-        if parts.len() < 2 {
-            return Err("expected external use path, got crate root `self` import".to_string());
+        if parts.is_empty() {
+            return Err("only external crate use paths are supported".to_string());
         }
     } else {
         parts.push(item);
     }
 
-    if parts.len() < 2 {
-        return Err("expected external use path".to_string());
-    }
     if matches!(parts[0].as_str(), "crate" | "self" | "super") {
         return Err("only external crate use paths are supported".to_string());
     }
 
+    let crate_name = parts[0].replace('-', "_");
+    let (segments, item) = if parts.len() == 1 {
+        (Vec::new(), None)
+    } else {
+        (
+            parts[1..parts.len() - 1].to_vec(),
+            Some(parts.last().expect("parts has len >= 2").clone()),
+        )
+    };
     imports.push(ImportPath {
-        crate_name: parts[0].replace('-', "_"),
-        segments: parts[1..parts.len() - 1].to_vec(),
-        item: parts.last().expect("parts has len >= 2").clone(),
+        crate_name,
+        segments,
+        item,
         self_parent,
     });
     Ok(())
@@ -173,7 +180,7 @@ mod tests {
         let import = parse_use_line("use syn::ItemUse;").unwrap();
         assert_eq!(import.crate_name, "syn");
         assert_eq!(import.segments, Vec::<String>::new());
-        assert_eq!(import.item, "ItemUse");
+        assert_eq!(import.item.as_deref(), Some("ItemUse"));
         assert!(!import.self_parent);
 
         let import = parse_use_line("use syn::ItemUse").unwrap();
@@ -199,7 +206,7 @@ mod tests {
         assert_eq!(import.full_path(), "r#type::r#match::r#loop");
         assert_eq!(identifier_key(&import.crate_name), "type");
         assert_eq!(identifier_key(&import.segments[0]), "match");
-        assert_eq!(identifier_key(&import.item), "loop");
+        assert_eq!(identifier_key(import.item.as_deref().unwrap()), "loop");
     }
 
     #[test]
@@ -219,7 +226,7 @@ mod tests {
     fn parses_alias_without_use_or_semicolon() {
         let import = parse_use_line("syn::ItemUse as IU").unwrap();
         assert_eq!(import.crate_name, "syn");
-        assert_eq!(import.item, "ItemUse");
+        assert_eq!(import.item.as_deref(), Some("ItemUse"));
     }
 
     #[test]
@@ -246,16 +253,16 @@ mod tests {
         let import = parse_use_line("use syn::{item::UseTree};").unwrap();
         assert_eq!(import.crate_name, "syn");
         assert_eq!(import.segments, vec!["item"]);
-        assert_eq!(import.item, "UseTree");
+        assert_eq!(import.item.as_deref(), Some("UseTree"));
     }
 
     #[test]
     fn parses_multi_item_brace_use() {
         let imports = parse_use_lines("use syn::{ItemUse, item::UseTree};").unwrap();
         assert_eq!(imports.len(), 2);
-        assert_eq!(imports[0].item, "ItemUse");
+        assert_eq!(imports[0].item.as_deref(), Some("ItemUse"));
         assert_eq!(imports[1].segments, vec!["item"]);
-        assert_eq!(imports[1].item, "UseTree");
+        assert_eq!(imports[1].item.as_deref(), Some("UseTree"));
 
         let err = parse_use_line("use syn::{ItemUse, UseTree};").unwrap_err();
         assert_eq!(err, "expected one import path");
@@ -334,21 +341,55 @@ mod tests {
     }
 
     #[test]
-    fn rejects_absolute_and_too_short_paths() {
-        let err = parse_use_line("use ::syn::ItemUse;").unwrap_err();
+    fn parses_absolute_crate_root_and_grouped_self_imports() {
+        for line in ["use ::syn::ItemUse;", "use::syn::ItemUse;"] {
+            let import = parse_use_line(line).unwrap();
+            assert_eq!(import.full_path(), "syn::ItemUse");
+            assert!(!import.self_parent);
+        }
+
+        let bare = parse_use_line("pub use encoding_rs as encoding;").unwrap();
+        assert_eq!(bare.crate_name, "encoding_rs");
+        assert!(bare.segments.is_empty());
+        assert_eq!(bare.item, None);
+        assert!(!bare.self_parent);
+        assert_eq!(bare.full_path(), "encoding_rs");
+
+        let root_self = parse_use_lines("pub use ropey::{self, Rope};").unwrap();
+        assert_eq!(root_self.len(), 2);
+        assert_eq!(root_self[0].full_path(), "ropey");
+        assert_eq!(root_self[0].item, None);
+        assert!(root_self[0].self_parent);
+        assert_eq!(root_self[1].full_path(), "ropey::Rope");
+        assert!(!root_self[1].self_parent);
+
+        let mixed_roots = parse_use_lines("pub use {regex, tree_house::tree_sitter};").unwrap();
         assert_eq!(
-            err,
-            "absolute use paths with leading `::` are not supported"
+            mixed_roots
+                .iter()
+                .map(ImportPath::full_path)
+                .collect::<Vec<_>>(),
+            vec!["regex", "tree_house::tree_sitter"]
         );
 
-        let err = parse_use_line("use syn;").unwrap_err();
-        assert!(err.contains("expected external use path"));
+        for local in [
+            "use self;",
+            "use {self};",
+            "use crate;",
+            "use super;",
+            "use self::Thing;",
+            "use ::crate::Thing;",
+            "use ::self::Thing;",
+        ] {
+            let err = parse_use_line(local).unwrap_err();
+            assert_eq!(
+                err, "only external crate use paths are supported",
+                "{local}"
+            );
+        }
 
-        let err = parse_use_line("use self::Thing;").unwrap_err();
-        assert_eq!(err, "only external crate use paths are supported");
-
-        let err = parse_use_line("use syn::{self};").unwrap_err();
-        assert!(err.contains("crate root `self` import"));
+        let err = parse_use_input("use {};").unwrap_err();
+        assert!(err.contains("expected external use path"), "{err}");
     }
 
     #[test]
@@ -358,6 +399,9 @@ mod tests {
 
         let err = parse_use_lines("use syn::{ItemUse,,UseTree};").unwrap_err();
         assert!(err.contains("invalid use import syntax"));
+
+        let err = parse_use_line("use:::syn::ItemUse;").unwrap_err();
+        assert!(err.contains("invalid use import syntax"));
     }
 
     #[test]
@@ -365,7 +409,7 @@ mod tests {
         let import = ImportPath {
             crate_name: "tokio".into(),
             segments: vec!["sync".into(), "mpsc".into()],
-            item: "Sender".into(),
+            item: Some("Sender".into()),
             self_parent: false,
         };
         assert_eq!(import.full_path(), "tokio::sync::mpsc::Sender");

@@ -116,7 +116,7 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v10").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v11").hash(&mut identity);
     rustc_version.hash(&mut identity);
     let rustdoc = &session.rustdoc.executable;
     rustdoc.hash(&mut identity);
@@ -356,6 +356,16 @@ pub(crate) fn generate(
     let (docs, fresh) = if let Some(docs) = cached_docs {
         (docs, true)
     } else {
+        static CARGO_PRE_191_WARNED: AtomicBool = AtomicBool::new(false);
+        if !compiler.workspace_enabled()
+            && response_files.is_empty()
+            && metadata.build_directory.is_none()
+            && !CARGO_PRE_191_WARNED.swap(true, Ordering::Relaxed)
+        {
+            eprintln!(
+                "excra: note: Cargo < 1.91 does not support shared build directories (CARGO_BUILD_BUILD_DIR); intermediates stay isolated under target/excra"
+            );
+        }
         let mut command = Command::new("cargo");
         command.current_dir(manifest.parent().expect("manifest has a parent"));
         command
@@ -442,6 +452,23 @@ pub(crate) fn generate(
             });
         }
     }
+    let parent_unit = (package.id.clone(), host_context);
+    let mut serde_crates = Vec::new();
+    if !configuration.has_source_replacement() {
+        for external in &external_crates {
+            if external.parent == parent_unit
+                && let Some(dep_pkg) = index.package(&external.unit.0)
+                && matches!(dep_pkg.name.as_str(), "serde" | "serde_derive")
+                && dep_pkg
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| is_crates_io_source(&source.repr))
+                && !serde_crates.contains(&external.name)
+            {
+                serde_crates.push(external.name.clone());
+            }
+        }
+    }
     Ok(Documentation {
         directory: docs,
         fresh,
@@ -455,6 +482,7 @@ pub(crate) fn generate(
             package,
             configuration,
             host_context,
+            serde_crates,
         ),
         external_crates,
         _generation_lock: generation_lock,
@@ -1049,6 +1077,7 @@ struct SourceContext {
     unit: Option<UnitKey>,
     edition_2015: bool,
     external_source: Option<PathBuf>,
+    serde_crates: Vec<String>,
     cache: RefCell<SourceCache>,
 }
 
@@ -1170,6 +1199,7 @@ impl SourceContext {
             unit: self.unit.clone(),
             edition_2015: self.edition_2015,
             external_source: self.external_source.clone(),
+            serde_crates: self.serde_crates.clone(),
             ..Default::default()
         }
     }
@@ -1180,6 +1210,7 @@ impl SourceContext {
         package: &Package,
         configuration: &CargoConfig,
         host: bool,
+        serde_crates: Vec<String>,
     ) -> Self {
         // The platform probe supplies compiler cfg, not arbitrary rustdoc or
         // build-script cfg. Such contexts must remain unknown to this pass.
@@ -1247,6 +1278,7 @@ impl SourceContext {
             cfg,
             unit: Some((package.id.clone(), host)),
             edition_2015: package.edition.as_str() == "2015",
+            serde_crates,
             ..Default::default()
         }
     }
@@ -1334,7 +1366,8 @@ impl SourceContext {
     }
 
     fn complete_items(&self, items: &[syn::Item]) -> bool {
-        plain_items(items)
+        let scope = ModuleDeriveScope::from_items(items, self);
+        plain_items_in_scope(items, &scope)
             && items.iter().all(|item| {
                 item_attributes(item).is_some_and(|attrs| self.enabled(attrs) == Some(true))
                     && match item {
@@ -1388,35 +1421,246 @@ fn config_flags_change_cfg(section: &toml::Value) -> bool {
     })
 }
 
+fn is_crates_io_source(source: &str) -> bool {
+    matches!(
+        source,
+        "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/"
+    )
+}
+
+fn is_builtin_derive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default"
+    )
+}
+
+fn is_plain_non_derive_attribute(attribute: &syn::Attribute) -> bool {
+    [
+        "doc",
+        "cfg",
+        "allow",
+        "warn",
+        "deny",
+        "forbid",
+        "deprecated",
+        "path",
+        "macro_export",
+        "no_std",
+        "no_main",
+        "recursion_limit",
+        "type_length_limit",
+        "expect",
+        "inline",
+        "cold",
+        "must_use",
+        "repr",
+        "non_exhaustive",
+        "proc_macro",
+        "proc_macro_attribute",
+        "proc_macro_derive",
+    ]
+    .iter()
+    .any(|name| attribute.path().is_ident(name))
+}
+
 fn plain_attributes(attributes: &[syn::Attribute]) -> bool {
     attributes.iter().all(|attribute| {
-        [
-            "doc",
-            "cfg",
-            "allow",
-            "warn",
-            "deny",
-            "forbid",
-            "deprecated",
-            "path",
-            "macro_export",
-            "no_std",
-            "no_main",
-            "recursion_limit",
-            "type_length_limit",
-            "expect",
-            "inline",
-            "cold",
-            "must_use",
-            "repr",
-            "non_exhaustive",
-            "derive",
-            "proc_macro",
-            "proc_macro_attribute",
-            "proc_macro_derive",
-        ]
-        .iter()
-        .any(|name| attribute.path().is_ident(name))
+        is_plain_non_derive_attribute(attribute) || attribute.path().is_ident("derive")
+    })
+}
+
+struct ModuleDeriveScope<'a> {
+    serde_crates: &'a [String],
+    has_glob_or_macro: bool,
+    shadowed: HashSet<String>,
+    std_derives: HashMap<String, (String, bool)>,
+    serde_derives: HashMap<String, (String, bool)>,
+}
+
+impl<'a> ModuleDeriveScope<'a> {
+    fn from_items(items: &'a [syn::Item], context: &'a SourceContext) -> Self {
+        let mut scope = Self {
+            serde_crates: &context.serde_crates,
+            has_glob_or_macro: false,
+            shadowed: HashSet::new(),
+            std_derives: HashMap::new(),
+            serde_derives: HashMap::new(),
+        };
+        for item in items {
+            match item {
+                syn::Item::Use(import) => {
+                    let mut prefix = Vec::new();
+                    scope.collect_use(&import.tree, &mut prefix, import.leading_colon.is_some());
+                }
+                syn::Item::Macro(mac) => {
+                    if let Some(ident) = &mac.ident {
+                        scope.shadow_name(identifier_key(&ident.to_string()).into_owned());
+                    } else {
+                        scope.has_glob_or_macro = true;
+                    }
+                }
+                _ => {
+                    if let Some((ident, _, _)) = declaration_binding(item) {
+                        scope.shadow_name(identifier_key(&ident.to_string()).into_owned());
+                    }
+                }
+            }
+        }
+        scope
+    }
+
+    fn shadow_name(&mut self, name: String) {
+        self.std_derives.remove(&name);
+        self.serde_derives.remove(&name);
+        self.shadowed.insert(name);
+    }
+
+    fn collect_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, leading: bool) {
+        match tree {
+            syn::UseTree::Path(path) => {
+                prefix.push(identifier_key(&path.ident.to_string()).into_owned());
+                self.collect_use(&path.tree, prefix, leading);
+                prefix.pop();
+            }
+            syn::UseTree::Name(name) => {
+                let ident = identifier_key(&name.ident.to_string()).into_owned();
+                if ident == "self" {
+                    if let Some(bound) = prefix.last().cloned() {
+                        self.shadow_name(bound);
+                    }
+                    return;
+                }
+                self.record_use_binding(prefix, &ident, ident.clone(), leading);
+            }
+            syn::UseTree::Rename(rename) => {
+                let target = identifier_key(&rename.ident.to_string()).into_owned();
+                let bound = identifier_key(&rename.rename.to_string()).into_owned();
+                if bound == "_" {
+                    return;
+                }
+                if target == "self" {
+                    self.shadow_name(bound);
+                    return;
+                }
+                self.record_use_binding(prefix, &target, bound, leading);
+            }
+            syn::UseTree::Glob(_) => self.has_glob_or_macro = true,
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.collect_use(item, prefix, leading);
+                }
+            }
+        }
+    }
+
+    fn record_use_binding(
+        &mut self,
+        prefix: &[String],
+        target: &str,
+        bound: String,
+        leading: bool,
+    ) {
+        let is_std = matches!(prefix.first().map(String::as_str), Some("core" | "std"))
+            && is_builtin_derive_name(target);
+        let is_serde = prefix.len() == 1
+            && self.serde_crates.iter().any(|name| name == &prefix[0])
+            && matches!(target, "Serialize" | "Deserialize");
+        if is_std && !self.shadowed.contains(&bound) {
+            self.std_derives.insert(bound, (prefix[0].clone(), leading));
+        } else if is_serde && !self.shadowed.contains(&bound) {
+            self.serde_derives
+                .insert(bound, (prefix[0].clone(), leading));
+        } else {
+            self.shadow_name(bound);
+        }
+    }
+
+    fn is_serde_derive_path(&self, path: &syn::Path) -> bool {
+        let segments = path
+            .segments
+            .iter()
+            .map(|seg| identifier_key(&seg.ident.to_string()).into_owned())
+            .collect::<Vec<_>>();
+        match segments.as_slice() {
+            [name] if path.leading_colon.is_none() => {
+                self.serde_derives.get(name).is_some_and(|(root, leading)| {
+                    !self.shadowed.contains(name) && (*leading || !self.shadowed.contains(root))
+                })
+            }
+            [crate_name, item] => {
+                self.serde_crates.iter().any(|name| name == crate_name)
+                    && (path.leading_colon.is_some() || !self.shadowed.contains(crate_name))
+                    && matches!(item.as_str(), "Serialize" | "Deserialize")
+            }
+            _ => false,
+        }
+    }
+
+    fn is_safe_derive_path(&self, path: &syn::Path) -> bool {
+        if self.is_serde_derive_path(path) {
+            return true;
+        }
+        let segments = path
+            .segments
+            .iter()
+            .map(|seg| identifier_key(&seg.ident.to_string()).into_owned())
+            .collect::<Vec<_>>();
+        match segments.as_slice() {
+            [name] if path.leading_colon.is_none() => {
+                if self.shadowed.contains(name) {
+                    return false;
+                }
+                self.std_derives
+                    .get(name)
+                    .is_some_and(|(root, leading)| *leading || !self.shadowed.contains(root))
+                    || (!self.has_glob_or_macro && is_builtin_derive_name(name))
+            }
+            [first, .., last] if matches!(first.as_str(), "core" | "std") => {
+                (path.leading_colon.is_some() || !self.shadowed.contains(first))
+                    && is_builtin_derive_name(last)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn parse_derive_paths(attribute: &syn::Attribute) -> Option<Vec<syn::Path>> {
+    attribute
+        .parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+        .ok()
+        .map(|paths| paths.into_iter().collect())
+}
+
+fn has_serde_derive(attributes: &[syn::Attribute], scope: &ModuleDeriveScope<'_>) -> bool {
+    attributes.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && parse_derive_paths(attr)
+                .is_some_and(|paths| paths.iter().any(|path| scope.is_serde_derive_path(path)))
+    })
+}
+
+fn safe_item_attributes(
+    attributes: &[syn::Attribute],
+    scope: &ModuleDeriveScope<'_>,
+    require_safe_derives: bool,
+) -> bool {
+    let has_serde = has_serde_derive(attributes, scope);
+    attributes.iter().all(|attribute| {
+        if is_plain_non_derive_attribute(attribute) {
+            return true;
+        }
+        if attribute.path().is_ident("serde") {
+            return has_serde;
+        }
+        if attribute.path().is_ident("derive") {
+            if !require_safe_derives {
+                return true;
+            }
+            return parse_derive_paths(attribute)
+                .is_some_and(|paths| paths.iter().all(|path| scope.is_safe_derive_path(path)));
+        }
+        false
     })
 }
 
@@ -1442,15 +1686,12 @@ fn item_attributes(item: &syn::Item) -> Option<&[syn::Attribute]> {
     })
 }
 
-fn plain_items(items: &[syn::Item]) -> bool {
+fn plain_items_in_scope(items: &[syn::Item], scope: &ModuleDeriveScope<'_>) -> bool {
     items.iter().all(|item| {
         item_attributes(item).is_some_and(|attrs| {
-            // Derives retain the annotated declaration, but an imported
-            // procedural derive can introduce additional bindings.
-            plain_attributes(attrs)
-                && !attrs
-                    .iter()
-                    .any(|attribute| attribute.path().is_ident("derive"))
+            // Built-in standard derives and crates.io serde derives only emit
+            // trait impls; unknown procedural derives can introduce bindings.
+            safe_item_attributes(attrs, scope, true)
                 && match item {
                     syn::Item::ForeignMod(block) => block.items.iter().all(|item| {
                         foreign_binding(item).is_some()
@@ -1581,7 +1822,10 @@ fn external_definition(
         if let Some((ident, kind)) = declaration(item)
             && identifier_key(&ident.to_string()) == *name
         {
-            if !unconditional_attributes(item_attributes(item)?) {
+            if item_attributes(item)?
+                .iter()
+                .any(|attribute| attribute.path().is_ident("cfg"))
+            {
                 return None;
             }
             kinds.insert(kind);
@@ -1872,8 +2116,9 @@ fn source_struct_namespaces(
         _ => None,
     });
     let item = declarations.next()?;
+    let derive_scope = ModuleDeriveScope::from_items(module_items.items(), context);
     if declarations.next().is_some()
-        || !plain_attributes(&item.attrs)
+        || !safe_item_attributes(&item.attrs, &derive_scope, false)
         || context.enabled(&item.attrs) != Some(true)
     {
         return None;
@@ -2045,10 +2290,14 @@ fn local_source_namespaces(
             if let syn::Item::Enum(item) = item
                 && identifier_key(&item.ident.to_string()) == *name
             {
+                let derive_scope = ModuleDeriveScope::from_items(items, context);
+                let has_serde = has_serde_derive(&item.attrs, &derive_scope);
                 for item in &item.variants {
                     if identifier_key(&item.ident.to_string()) == variant {
-                        if !plain_attributes(&item.attrs)
-                            || context.enabled(&item.attrs) != Some(true)
+                        if !item.attrs.iter().all(|attr| {
+                            is_plain_non_derive_attribute(attr)
+                                || (has_serde && attr.path().is_ident("serde"))
+                        }) || context.enabled(&item.attrs) != Some(true)
                         {
                             return None;
                         }
@@ -2140,8 +2389,11 @@ fn source_bindings(
 ) -> SourceBindings {
     let mut source = SourceBindings::default();
     let mut uncertain_imports = 0;
+    let derive_scope = ModuleDeriveScope::from_items(items, context);
     for item in items {
-        let Some(attrs) = item_attributes(item).filter(|attrs| plain_attributes(attrs)) else {
+        let Some(attrs) =
+            item_attributes(item).filter(|attrs| safe_item_attributes(attrs, &derive_scope, false))
+        else {
             continue;
         };
         if let syn::Item::ForeignMod(block) = item {
@@ -3322,7 +3574,7 @@ impl<'a> HtmlLookup<'a> {
             .segments
             .iter()
             .cloned()
-            .chain(std::iter::once(import.item.clone()))
+            .chain(import.item.iter().cloned())
             .collect::<Vec<_>>();
         let outcome =
             self.find_target(crate_name, &path, import.self_parent, &import.full_path())?;
@@ -4277,6 +4529,11 @@ fn attribute<'a>(html: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn local_link(docs: &Path, directory: &Path, href: &str) -> Result<HtmlItem, String> {
+    if is_external_url(href) {
+        return Err(format!(
+            "rustdoc link '{href}' is unavailable (points outside local crate documentation)"
+        ));
+    }
     let (path, fragment) = match href.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment.to_string())),
         None => (href, None),
@@ -4556,12 +4813,26 @@ impl HtmlVisitor for CodeLinks {
         VisitResult::Continue
     }
 
-    fn visit_element_end(&mut self, ctx: &NodeContext<'_>, _: &str) -> VisitResult {
+    fn visit_summary(&mut self, _: &NodeContext<'_>, text: &str) -> VisitResult {
+        if self.skip_ui && (text.starts_with('#') || text.contains("\n#")) {
+            VisitResult::Custom(format!("\n\n{text}\n\n"))
+        } else {
+            VisitResult::Continue
+        }
+    }
+
+    fn visit_element_end(&mut self, ctx: &NodeContext<'_>, output: &str) -> VisitResult {
         if ctx.tag_name == "a" {
             self.link_text = None;
         }
         if code_node(ctx) {
             self.depth -= 1;
+        }
+        if self.skip_ui && section_header_span(ctx) {
+            let trimmed = output.trim();
+            if !trimmed.is_empty() {
+                return VisitResult::Custom(format!("\n\n{trimmed}\n\n"));
+            }
         }
         VisitResult::Continue
     }
@@ -4579,6 +4850,15 @@ impl HtmlVisitor for CodeLinks {
             VisitResult::Continue
         }
     }
+}
+
+fn section_header_span(ctx: &NodeContext<'_>) -> bool {
+    ctx.tag_name == "span"
+        && ctx.attributes().get("class").is_some_and(|classes| {
+            classes
+                .split_whitespace()
+                .any(|class| class == "section-header")
+        })
 }
 
 fn code_node(ctx: &NodeContext<'_>) -> bool {
@@ -5737,6 +6017,161 @@ mod tests {
                 Some("my-crate"),
                 Some("1.2")
             )
+        );
+    }
+
+    #[test]
+    fn summary_headings_and_section_header_spans_render_clean_markdown() {
+        let html = r##"<html><body><main>
+            <details open>
+                <summary><section id="method.from_slice" class="method"><a class="src rightside" href="../src/crate/lib.rs.html#1-5">Source</a><h4 class="code-header">pub fn <a href="#method.from_slice">from_slice</a>(data: &amp;[u8]) -&gt; Option&lt;Self&gt;</h4></section></summary>
+                <div class="docblock"><p>Creates from slice.</p></div>
+            </details>
+            <details open>
+                <summary><h4 class="code-header">type Output</h4></summary>
+            </details>
+            <details>
+                <summary>Click to expand</summary>
+                <p>Details text.</p>
+            </details>
+            <h2>Fields</h2>
+            <span id="structfield.sx" class="structfield section-header"><a href="#structfield.sx" class="anchor field">§</a><code>sx: <a class="primitive" href="f32.html">f32</a></code></span>
+            <span id="structfield.kx" class="structfield section-header"><a href="#structfield.kx" class="anchor field">§</a><code>kx: <a class="primitive" href="f32.html">f32</a></code></span>
+        </main></body></html>"##;
+        let md = markdown_content_from_html(Path::new("struct.Test.html"), html).unwrap();
+        assert!(!md.contains("**[Source]"), "{md}");
+        assert!(!md.contains("**####"), "{md}");
+        assert!(!md.contains("`**"), "{md}");
+        assert!(
+            md.contains("[Source](../src/crate/lib.rs.html#1-5)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("#### `pub fn from_slice(data: &[u8]) -> Option<Self>`"),
+            "{md}"
+        );
+        assert!(md.contains("#### `type Output`"), "{md}");
+        assert!(md.contains("**Click to expand**"), "{md}");
+        assert!(!md.contains("`sx: f32``kx: f32`"), "{md}");
+        assert!(md.contains("`sx: f32`") && md.contains("`kx: f32`"), "{md}");
+    }
+
+    #[test]
+    fn safe_derives_and_serde_helpers_enforce_provenance_and_shadowing() {
+        assert!(is_crates_io_source(
+            "registry+https://github.com/rust-lang/crates.io-index"
+        ));
+        assert!(is_crates_io_source("sparse+https://index.crates.io/"));
+        assert!(!is_crates_io_source("git+https://example.com/serde.git"));
+
+        let mut context = SourceContext {
+            cfg: Some(Vec::new()),
+            serde_crates: vec!["serde".into()],
+            ..Default::default()
+        };
+        let clean: syn::File = syn::parse_str(
+            r#"
+            use std::fmt::Debug;
+            use serde::{Deserialize, Serialize as Ser};
+            #[derive(Debug, Clone, core::cmp::Eq, Ser, Deserialize, ::serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            pub struct Clean { pub x: u8 }
+            "#,
+        )
+        .unwrap();
+        assert!(context.complete_items(&clean.items));
+
+        // Without crates.io serde provenance, serde derives and #[serde(...)] are rejected.
+        context.serde_crates.clear();
+        assert!(!context.complete_items(&clean.items));
+        let scope_no_serde = ModuleDeriveScope::from_items(&clean.items, &context);
+        assert!(!safe_item_attributes(
+            item_attributes(&clean.items[2]).unwrap(),
+            &scope_no_serde,
+            false
+        ));
+
+        // Unknown derive macros remain incomplete even when serde is available.
+        context.serde_crates = vec!["serde".into()];
+        let custom: syn::File = syn::parse_str(
+            r#"
+            #[derive(Debug, UnknownDerive)]
+            pub struct Custom;
+            "#,
+        )
+        .unwrap();
+        assert!(!context.complete_items(&custom.items));
+        let scope_custom = ModuleDeriveScope::from_items(&custom.items, &context);
+        assert!(safe_item_attributes(
+            item_attributes(&custom.items[0]).unwrap(),
+            &scope_custom,
+            false
+        ));
+
+        // Local shadowing or glob imports prevent trusting unqualified derives.
+        let shadowed: syn::File = syn::parse_str(
+            r#"
+            use other::{self, Debug as _, serde as _};
+            struct Debug;
+            mod serde {}
+            macro_rules! Clone { () => {}; }
+            #[derive(Debug, Clone, serde::Serialize)]
+            pub struct Shadowed;
+            "#,
+        )
+        .unwrap();
+        assert!(!context.complete_items(&shadowed.items));
+
+        let globbed: syn::File = syn::parse_str(
+            r#"
+            use other::*;
+            use other::inner::{self as inner_alias};
+            #[derive(Debug)]
+            pub struct Globbed;
+            "#,
+        )
+        .unwrap();
+        assert!(!context.complete_items(&globbed.items));
+
+        // Private-field tuple structs with verified #[serde(...)] keep their
+        // in-module constructor namespace so source_bindings and HTML visible
+        // namespaces stay consistent.
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("lib.rs");
+        fs::write(
+            &source,
+            r#"
+            use serde::{Deserialize, Serialize};
+            #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+            #[serde(transparent)]
+            pub struct Severity(i32);
+            #[derive(Deserialize, Serialize)]
+            pub enum Kind {
+                #[serde(rename = "error")]
+                Error,
+            }
+            "#,
+        )
+        .unwrap();
+        let file_context = SourceContext {
+            external_source: Some(source),
+            cfg: Some(Vec::new()),
+            serde_crates: vec!["serde".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            source_struct_namespaces(temp.path(), &file_context, Path::new("demo"), "Severity"),
+            Some(1 | 2)
+        );
+        assert_eq!(
+            local_source_namespaces(
+                temp.path(),
+                &file_context,
+                &["demo".into(), "Kind".into()],
+                Some("Error"),
+                None,
+            ),
+            Some(1 | 2)
         );
     }
 }

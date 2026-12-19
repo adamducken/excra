@@ -315,7 +315,7 @@ fn run() -> Result<(), String> {
                 .segments
                 .iter()
                 .cloned()
-                .chain(std::iter::once(import.item.clone()))
+                .chain(import.item.iter().cloned())
                 .collect::<Vec<_>>();
             dispatched.insert((query_index, unit.clone(), path.clone(), import.self_parent));
             pending.push(PendingLookup {
@@ -458,6 +458,11 @@ fn run() -> Result<(), String> {
                 let resolved_package = (entry.package_id != dependency.package.id)
                     .then(|| index.package(&entry.package_id))
                     .flatten();
+                let content = if args.no_blanket {
+                    strip_blanket_implementations(&entry.content)
+                } else {
+                    std::borrow::Cow::Borrowed(entry.content.as_str())
+                };
                 rendered.push(render_report(
                     root,
                     dependency,
@@ -467,7 +472,7 @@ fn run() -> Result<(), String> {
                     &ReportPage {
                         page: &entry.page,
                         markdown: &entry.markdown,
-                        content: &entry.content,
+                        content: &content,
                     },
                 )?);
             }
@@ -575,6 +580,63 @@ struct ReportPage<'a> {
     content: &'a str,
 }
 
+fn strip_blanket_implementations(markdown: &str) -> std::borrow::Cow<'_, str> {
+    if !markdown.contains("## Blanket Implementations") {
+        return std::borrow::Cow::Borrowed(markdown);
+    }
+    let mut out = String::with_capacity(markdown.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut skipping = false;
+    let mut stripped = false;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let leading = trimmed.trim_start_matches(' ');
+        if let Some((ch, len)) = fence {
+            if leading.bytes().all(|b| b == ch as u8) && leading.len() >= len {
+                fence = None;
+            }
+            if !skipping {
+                out.push_str(line);
+            }
+            continue;
+        }
+        if let Some(first) = leading.chars().next()
+            && matches!(first, '`' | '~')
+        {
+            let run = leading.chars().take_while(|&c| c == first).count();
+            if run >= 3 {
+                fence = Some((first, run));
+                if !skipping {
+                    out.push_str(line);
+                }
+                continue;
+            }
+        }
+        if skipping {
+            if trimmed.starts_with("## ") {
+                skipping = false;
+                out.push_str(line);
+            }
+            continue;
+        }
+        if trimmed == "## Blanket Implementations" {
+            skipping = true;
+            stripped = true;
+            continue;
+        }
+        out.push_str(line);
+    }
+    if !stripped {
+        return std::borrow::Cow::Borrowed(markdown);
+    }
+    let trimmed_end = out.trim_end();
+    if trimmed_end.len() < out.len() {
+        out.truncate(trimmed_end.len());
+        out.push('\n');
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn render_report(
     root: &Package,
     dependency: &ResolvedDependency<'_>,
@@ -610,4 +672,27 @@ fn render_report(
         doc.markdown.display(),
         doc.content,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_blanket_implementations;
+
+    #[test]
+    fn strip_blanket_implementations_respects_fences_and_following_sections() {
+        let plain = "# Struct Foo\n\n## Fields\n\n`x: u8`\n";
+        assert_eq!(strip_blanket_implementations(plain), plain);
+
+        let in_fence = "# Struct Foo\n\n```markdown\n## Blanket Implementations\nkeep\n```\n\n~~~text\n## Blanket Implementations\nkeep2\n~~~\n";
+        assert_eq!(strip_blanket_implementations(in_fence), in_fence);
+
+        let with_blanket = "# Struct Foo\n\n## Auto Trait Implementations\n\n### `impl Send for Foo`\n\n## Blanket Implementations\n\n### `impl<T> Any for T`\n\n```rust\n## Not A Heading\n```\n\n## Custom Tail\n\nTail text.\n";
+        assert_eq!(
+            strip_blanket_implementations(with_blanket),
+            "# Struct Foo\n\n## Auto Trait Implementations\n\n### `impl Send for Foo`\n\n## Custom Tail\n\nTail text.\n"
+        );
+
+        let at_eof = "# Struct Foo\n\n## Blanket Implementations\n\n### `impl<T> Any for T`\n";
+        assert_eq!(strip_blanket_implementations(at_eof), "# Struct Foo\n");
+    }
 }

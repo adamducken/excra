@@ -111,6 +111,8 @@ pub(crate) struct DependencyEntry {
 pub(crate) struct DependencyIndex {
     entries: HashMap<String, Vec<DependencyEntry>>,
     excluded: HashMap<String, ExcludedDependencyKinds>,
+    inactive_optional: HashMap<String, Vec<String>>,
+    inactive_targets: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -332,7 +334,60 @@ fn index_dependencies(
             }
         }
     }
+    if let Some(package) = package_by_id(&metadata.packages, package_id) {
+        for dep in &package.dependencies {
+            if !dependency_kind_allowed(dep.kind, filter) {
+                continue;
+            }
+            let alias = dep.rename.as_deref().unwrap_or(&dep.name);
+            let crate_name = alias.replace('-', "_");
+            let platform_matches = platform.is_none_or(|(target, host, root_is_host)| {
+                let effective = if dep.kind == DependencyKind::Build
+                    || (root_is_host && dep.kind == DependencyKind::Normal)
+                {
+                    host
+                } else {
+                    target
+                };
+                effective.matches(dep.target.as_ref())
+            });
+            if !platform_matches {
+                if let Some(target) = &dep.target {
+                    let targets = deps.inactive_targets.entry(crate_name).or_default();
+                    let label = target.to_string();
+                    if !targets.contains(&label) {
+                        targets.push(label);
+                    }
+                }
+                continue;
+            }
+            if dep.optional {
+                let features = deps.inactive_optional.entry(crate_name).or_default();
+                for name in enabling_features(package, alias) {
+                    if !features.contains(&name) {
+                        features.push(name);
+                    }
+                }
+                features.sort();
+            }
+        }
+    }
     deps
+}
+
+fn enabling_features(package: &Package, alias: &str) -> Vec<String> {
+    let dep_prefix = format!("dep:{alias}");
+    let strong_prefix = format!("{alias}/");
+    let mut features = Vec::new();
+    for (feature, activates) in &package.features {
+        if activates
+            .iter()
+            .any(|item| item == &dep_prefix || item == alias || item.starts_with(&strong_prefix))
+        {
+            features.push(feature.clone());
+        }
+    }
+    features
 }
 
 #[cfg(test)]
@@ -395,6 +450,27 @@ pub(crate) fn resolve_dependency<'a>(
             return Err(ResolveError::NotDirectDependency(format!(
                 "crate '{crate_name}' is declared only in dependency contexts excluded by default; retry with {}",
                 flags.join(" or ")
+            )));
+        }
+        if let Some(features) = dependencies.inactive_optional.get(crate_name.as_ref()) {
+            let hint = if features.is_empty() {
+                "`--all-features`".to_string()
+            } else {
+                let list = features
+                    .iter()
+                    .map(|feature| format!("`--features {feature}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{list}, or `--all-features`")
+            };
+            return Err(ResolveError::NotDirectDependency(format!(
+                "crate '{crate_name}' is not a direct dependency of the selected package under the active features (optional dependency; retry with {hint})"
+            )));
+        }
+        if let Some(targets) = dependencies.inactive_targets.get(crate_name.as_ref()) {
+            return Err(ResolveError::NotDirectDependency(format!(
+                "crate '{crate_name}' is not a direct dependency of the selected package for the active target (declared only for {}; retry with a matching `--target`)",
+                targets.join(", ")
             )));
         }
         return Err(ResolveError::NotDirectDependency(format!(

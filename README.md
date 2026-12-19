@@ -37,6 +37,7 @@ directory is the default root.
 ```bash
 excra 'use syn::parse_file;'
 excra 'use tokio::sync::{Mutex, RwLock, Semaphore};' --root /path/to/project
+excra 'use tokio::sync::Mutex;' --no-blanket
 excra 'use dependency::Extra;' --features extra
 excra 'use dependency::Extra;' --all-features
 excra 'use dependency::DefaultApi;' --no-default-features
@@ -98,8 +99,9 @@ Compiled dependency artifacts share Cargo's project build directory
 (`CARGO_BUILD_BUILD_DIR`, defaulting to Cargo's target directory on Cargo 1.91+),
 so dependencies already compiled by `cargo check` or `cargo build` are reused
 directly without duplicating a separate build cache or invalidating subsequent
-builds (intermediates fall back to `target/excra/build-*` only when workspace
-compiler wrappers or `@response` files are active). Rendered HTML and Markdown
+builds (on Cargo `< 1.91`, which predates `CARGO_BUILD_BUILD_DIR`, or when
+workspace compiler wrappers or `@response` files are active, intermediates stay
+isolated under `target/excra`). Rendered HTML and Markdown
 stay isolated under `target/excra/docs-*`, platform probes under
 `target/excra/platform`, and validated workspace resolution caches under
 `target/excra/session-*`, relative to Cargo's target directory.
@@ -116,14 +118,17 @@ links usable. Navigation and interface controls are omitted from Markdown.
 
 ## Supported scope
 
-Concrete paths, nested brace imports, renames, modules, enum variants, raw
-identifiers, disjoint-namespace multi-item imports (such as a trait and derive
-macro sharing a name), public re-exports within the requested crate, and named
-external facade re-exports (`pub use ::other_crate as alias;` /
-`pub extern crate ...;`) are supported. Enum variant queries return the
-containing enum page. Mixed concrete-and-glob brace imports resolve their
-concrete items and report skipped glob arms on stderr. Same-namespace
-ambiguous item names are reported as errors.
+Concrete paths, leading `::` extern-prelude paths, crate-root and top-level
+`self` imports (`use serde_json;`, `use ropey::{self, Rope};`), nested brace
+imports, renames, modules, enum variants, raw identifiers, disjoint-namespace
+multi-item imports (such as a trait and derive macro sharing a name), public
+re-exports within the requested crate, and named external facade re-exports
+(`pub use ::other_crate as alias;` / `pub extern crate ...;`) are supported.
+Enum variant queries return the containing enum page. Mixed concrete-and-glob
+brace imports resolve their concrete items and report skipped glob arms on
+stderr. Pass `--no-blanket` to omit `## Blanket Implementations` sections from
+stdout while keeping full Markdown cached on disk. Same-namespace ambiguous item
+names are reported as errors.
 
 Pure glob imports, local paths (`crate`, `self`, `super`), standard-library
 crates (`std`, `core`, `alloc`), and dependencies not exposed through a direct

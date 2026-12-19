@@ -12,12 +12,15 @@ excra 'use crate_name::module::Item;'
 excra 'use syn::{parse_file, File};' --root /path/to/project
 ```
 
-Use dependency renames as imported by the consumer. Nested braces, renames,
-module imports, raw identifiers, disjoint-namespace items (such as a trait and
-derive macro with the same name), public re-exports inside the requested crate,
-and named external facade re-exports are supported. Variant queries return the
-containing enum's page. Mixed concrete-and-glob brace imports resolve their
-concrete items and note skipped glob arms on stderr.
+Use dependency renames as imported by the consumer. Leading `::` extern-prelude
+paths, crate-root and top-level `self` imports (`use serde_json;`,
+`use ropey::{self, Rope};`), nested braces, renames, module imports, raw
+identifiers, disjoint-namespace items (such as a trait and derive macro with the
+same name), public re-exports inside the requested crate, and named external
+facade re-exports are supported. Variant queries return the containing enum's
+page. Mixed concrete-and-glob brace imports resolve their concrete items and
+note skipped glob arms on stderr. Pass `--no-blanket` to omit
+`## Blanket Implementations` from stdout and save context tokens.
 
 ## Match Cargo selection
 
@@ -53,9 +56,10 @@ uses an isolated Cargo manifest with the resolved local source, selected
 features, mirrored workspace `[profile.dev]` settings, and a copy of the
 project's lockfile, running `cargo doc --offline --no-deps --lib`. Required
 crate dependencies share Cargo's project build directory (`target/` or the
-configured `build-dir` on Cargo 1.91+) so artifacts from `cargo check` / `cargo
-build` are reused directly; the consuming app and unrelated dependencies are not
-built or documented.
+configured `build-dir` on Cargo 1.91+; Cargo `< 1.91` prints a one-time note and
+keeps intermediates isolated under `target/excra`) so artifacts from
+`cargo check` / `cargo build` are reused directly; the consuming app and
+unrelated dependencies are not built or documented.
 
 Stable Rust 1.89 or newer suffices. Every subprocess uses `cargo` from `PATH`,
 including metadata; `CARGO` does not select the executable. Cargo uses the queried

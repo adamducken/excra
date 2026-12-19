@@ -6242,3 +6242,194 @@ fn shared_target_excra_warms_subsequent_cargo_check() {
     );
     assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
 }
+
+#[test]
+fn crate_root_bare_self_and_leading_colon_imports_resolve() {
+    let dir = project();
+    let root = dir.path();
+    for import in [
+        "use alias;",
+        "pub use alias as renamed;",
+        "use ::alias::Record;",
+        "use::alias::Record;",
+    ] {
+        let report = success(query(root, import, &[]));
+        assert!(report.contains("crate: api"), "{import}: {report}");
+    }
+    let grouped = success(query(root, "use alias::{self as a, Record};", &[]));
+    assert_eq!(paths(&grouped, "source: ").len(), 2, "{grouped}");
+    assert!(grouped.contains("import: use alias::{self};"), "{grouped}");
+    assert!(grouped.contains("import: use alias::Record;"), "{grouped}");
+    assert!(grouped.contains("pub struct Record"), "{grouped}");
+
+    let mixed_roots = success(query(root, "pub use {alias, alias::nested::Item};", &[]));
+    assert_eq!(paths(&mixed_roots, "source: ").len(), 2, "{mixed_roots}");
+    assert!(mixed_roots.contains("pub struct Item"), "{mixed_roots}");
+}
+
+#[test]
+fn no_blanket_omits_blanket_section_and_markdown_has_clean_headings_and_fields() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+pub struct Transform {
+    pub sx: f32,
+    pub kx: f32,
+    pub ky: f32,
+}
+
+impl Transform {
+    /// Identity transform.
+    pub fn identity() -> Self {
+        Self { sx: 1.0, kx: 0.0, ky: 0.0 }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let full = success(query(root, "use alias::Transform;", &[]));
+    assert!(full.contains("## Blanket Implementations"), "{full}");
+    assert!(!full.contains("**[Source]"), "{full}");
+    assert!(!full.contains("**####"), "{full}");
+    assert!(!full.contains("`**"), "{full}");
+    assert!(!full.contains("`sx: f32``kx: f32`"), "{full}");
+    assert!(
+        full.contains("`sx: f32`") && full.contains("`kx: f32`"),
+        "{full}"
+    );
+
+    let compact = success(query(root, "use alias::Transform;", &["--no-blanket"]));
+    assert!(!compact.contains("## Blanket Implementations"), "{compact}");
+    assert!(compact.contains("pub fn identity() -> Self"), "{compact}");
+    assert!(compact.contains("## Fields"), "{compact}");
+    let md_path = paths(&compact, "markdown: ").remove(0);
+    let saved = fs::read_to_string(md_path).unwrap();
+    assert!(
+        saved.contains("## Blanket Implementations"),
+        "saved markdown cache should stay complete"
+    );
+}
+
+#[test]
+fn inactive_optional_and_target_dependencies_give_actionable_diagnostics() {
+    let dir = project();
+    let root = dir.path();
+    member(
+        root,
+        "opt-api",
+        "[package]\nname = \"opt-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct OptItem;",
+    );
+    member(
+        root,
+        "target-api",
+        "[package]\nname = \"target-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct TargetItem;",
+    );
+    let manifest = root.join("app/Cargo.toml");
+    let updated = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace(
+            "[dependencies]",
+            "[dependencies]\nopt_api = { package = \"opt-api\", path = \"../opt-api\", optional = true }",
+        )
+        .replace(
+            "[features]",
+            "[target.'cfg(target_os = \"none\")'.dependencies]\ntarget_api = { package = \"target-api\", path = \"../target-api\" }\n\n[features]\nwith-opt = [\"dep:opt_api\"]",
+        );
+    fs::write(&manifest, updated).unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let err = failure(query(root, "use opt_api::OptItem;", &[]));
+    assert!(err.contains("not a direct dependency"), "{err}");
+    assert!(err.contains("--features with-opt"), "{err}");
+    assert!(err.contains("--all-features"), "{err}");
+
+    let target_err = failure(query(root, "use target_api::TargetItem;", &[]));
+    assert!(
+        target_err.contains("not a direct dependency"),
+        "{target_err}"
+    );
+    assert!(
+        target_err.contains("cfg(target_os = \"none\")"),
+        "{target_err}"
+    );
+    assert!(target_err.contains("--target"), "{target_err}");
+
+    let ok = success(query(
+        root,
+        "use opt_api::OptItem;",
+        &["--features", "with-opt"],
+    ));
+    assert!(ok.contains("pub struct OptItem"), "{ok}");
+
+    // Also verify external std link error does not surface an OS ENOENT error.
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "#[doc(no_inline)] pub use std::time::Duration;",
+    )
+    .unwrap();
+    let std_err = failure(query(root, "use alias::Duration;", &[]));
+    assert!(
+        std_err.contains("rustdoc link 'https://doc.rust-lang.org/"),
+        "{std_err}"
+    );
+    assert!(
+        std_err.contains("points outside local crate documentation"),
+        "{std_err}"
+    );
+    assert!(!std_err.contains("os error"), "{std_err}");
+}
+
+#[test]
+fn builtin_derives_on_non_inlined_glob_modules_do_not_block_inlined_siblings() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+macro_rules! mk_const {
+    () => {
+        impl Direct {
+            pub const ZERO: Self = Self(0);
+        }
+    };
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Direct(pub u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateTuple(i32);
+mk_const!();
+
+mod hidden_mod {
+    #[derive(Debug, Clone)]
+    pub struct InlinedType;
+}
+pub use hidden_mod::*;
+
+pub mod visible_mod {
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct VisibleItem {
+        pub count: usize,
+    }
+}
+pub use visible_mod::*;
+"#,
+    )
+    .unwrap();
+    let report = success(query(
+        root,
+        "use alias::{Direct, PrivateTuple, InlinedType};",
+        &[],
+    ));
+    assert!(report.contains("pub struct Direct"), "{report}");
+    assert!(report.contains("pub struct PrivateTuple"), "{report}");
+    assert!(report.contains("pub struct InlinedType"), "{report}");
+}
