@@ -89,19 +89,27 @@ Every subprocess uses `cargo` from `PATH`, including metadata; the `CARGO`
 environment variable does not select the executable. Cargo runs from the queried
 project's directory, using its installed toolchain and Cargo configuration.
 With no `--target`, Cargo handles its configured target.
-The isolated manifest uses its default development profile; root manifest
-profile and patch overrides are not copied.
+The isolated manifest mirrors the workspace root's `[profile.dev]` settings
+(filtering `[profile.dev.package]` overrides to crates in the documented closure)
+so compiled dependency artifacts match `cargo check` and `cargo build`; root
+manifest patch overrides are not copied.
 
-HTML, Markdown, and build artifacts remain under `target/excra/docs-*`,
-shared dependency build caches under `target/excra/build-*`, and validated
-workspace resolution caches under `target/excra/session-*`, relative to
-Cargo's target directory. Matching crate, feature, target, closure lockfile,
-Cargo configuration, compiler, and rustdoc flag selections reuse resolution
-metadata, build artifacts, immutable external docs, and unchanged Markdown.
-Other selections use separate directories. Each crate's cache stays locked
-until its requested reports have been copied into memory. Cargo progress is
-displayed on stderr. Remove `target/excra` when you no longer need the
-generated files.
+Compiled dependency artifacts share Cargo's project build directory
+(`CARGO_BUILD_BUILD_DIR`, defaulting to Cargo's target directory on Cargo 1.91+),
+so dependencies already compiled by `cargo check` or `cargo build` are reused
+directly without duplicating a separate build cache or invalidating subsequent
+builds (intermediates fall back to `target/excra/build-*` only when workspace
+compiler wrappers or `@response` files are active). Rendered HTML and Markdown
+stay isolated under `target/excra/docs-*`, platform probes under
+`target/excra/platform`, and validated workspace resolution caches under
+`target/excra/session-*`, relative to Cargo's target directory.
+Matching crate, feature, target, closure lockfile, Cargo configuration, compiler,
+profile, and rustdoc flag selections reuse resolution metadata, shared build
+artifacts, immutable external docs, and unchanged Markdown. Other selections use
+separate doc directories. Each crate's cache stays locked until its requested
+reports have been copied into memory. Cargo progress is displayed on stderr.
+Remove `target/excra` when you no longer need the generated docs and session
+caches.
 
 Markdown files sit beside their HTML pages, keeping relative source and API
 links usable. Navigation and interface controls are omitted from Markdown.

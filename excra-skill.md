@@ -50,18 +50,19 @@ Excra generates complete rustdoc HTML for each requested crate and converts the
 requested API pages to Markdown on demand (pass `--all-markdown` to convert
 every HTML page of the crate), then prints only the requested item pages. It
 uses an isolated Cargo manifest with the resolved local source, selected
-features, and a copy of the project's lockfile, running
-`cargo doc --offline --no-deps --lib`. Required crate dependencies may compile
-and share intermediate artifacts under `target/excra/build-*`; the consuming
-app and unrelated dependencies are not built or documented.
+features, mirrored workspace `[profile.dev]` settings, and a copy of the
+project's lockfile, running `cargo doc --offline --no-deps --lib`. Required
+crate dependencies share Cargo's project build directory (`target/` or the
+configured `build-dir` on Cargo 1.91+) so artifacts from `cargo check` / `cargo
+build` are reused directly; the consuming app and unrelated dependencies are not
+built or documented.
 
 Stable Rust 1.89 or newer suffices. Every subprocess uses `cargo` from `PATH`,
 including metadata; `CARGO` does not select the executable. Cargo uses the queried
-project's toolchain and configuration; documentation uses the isolated manifest's
-default development profile; root manifest profile and patch overrides are not copied.
-Generated HTML, Markdown, and build artifacts remain under Cargo's
-`target/excra/docs-*`. Matching selections reuse build artifacts and unchanged
-Markdown. Cargo progress appears on stderr.
+project's toolchain and configuration; root manifest patch overrides are not
+copied. Rendered HTML and Markdown remain isolated under Cargo's
+`target/excra/docs-*`. Matching selections reuse shared build artifacts and
+unchanged Markdown. Cargo progress appears on stderr.
 
 ## Scope and failures
 

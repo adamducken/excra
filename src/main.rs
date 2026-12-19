@@ -90,7 +90,9 @@ fn run() -> Result<(), String> {
             ));
         }
     }
-    let resolver_version = rustdoc_html::resolver_version(&base)?;
+    let workspace_settings = rustdoc_html::workspace_manifest_settings(&base)?;
+    let resolver_version = workspace_settings.resolver_version;
+    let dev_profile = workspace_settings.dev_profile;
     // Resolver 1 treats package/feature as a dependency feature. The
     // selected manifest already scopes unqualified features to this member.
     let metadata_features = if resolver_version == "1" {
@@ -215,6 +217,7 @@ fn run() -> Result<(), String> {
         target: args.target,
         config,
         resolver_version,
+        dev_profile,
         targeted,
         compiler,
         rustc_version,

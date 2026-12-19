@@ -100,6 +100,7 @@ pub(crate) fn generate(
     let contents = documentation_manifest(
         index,
         &session.resolver_version,
+        session.dev_profile.as_ref(),
         &units,
         package,
         host_context,
@@ -115,7 +116,7 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v9").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v10").hash(&mut identity);
     rustc_version.hash(&mut identity);
     let rustdoc = &session.rustdoc.executable;
     rustdoc.hash(&mut identity);
@@ -161,6 +162,7 @@ pub(crate) fn generate(
     }
     let target_flags = cargo_graph::target_flag_env_vars();
     target_flags.hash(&mut identity);
+    cargo_graph::dev_profile_env_vars().hash(&mut identity);
     let directories = std::iter::once(manifest.parent().expect("manifest has a parent")).chain(
         units.iter().filter_map(|unit| {
             index
@@ -170,13 +172,13 @@ pub(crate) fn generate(
                 .map(|dir| dir.as_std_path())
         }),
     );
+    let response_files =
+        cargo_graph::collect_response_files(directories, configuration, &target_flags);
     let mut response_hasher = std::collections::hash_map::DefaultHasher::new();
-    hash_response_files(
-        directories,
-        configuration,
-        &target_flags,
-        &mut response_hasher,
-    );
+    for path in &response_files {
+        path.hash(&mut response_hasher);
+        cargo_graph::hash_file(path, &mut response_hasher);
+    }
     let response_hash = response_hasher.finish();
     response_hash.hash(&mut identity);
     hash_closure_lockfile(&lock, &units, index, &mut identity);
@@ -187,25 +189,39 @@ pub(crate) fn generate(
         package.name,
         identity.finish()
     ));
-    let mut build_identity = std::collections::hash_map::DefaultHasher::new();
-    (env!("CARGO_PKG_VERSION"), "build-v1").hash(&mut build_identity);
-    rustc_version.hash(&mut build_identity);
-    compiler.hash(&mut build_identity);
-    response_hash.hash(&mut build_identity);
-    for name in [
-        "RUSTC",
-        "CARGO_BUILD_RUSTC",
-        "RUSTC_WRAPPER",
-        "CARGO_BUILD_RUSTC_WRAPPER",
-        "RUSTUP_TOOLCHAIN",
-    ] {
-        name.hash(&mut build_identity);
-        std::env::var_os(name).hash(&mut build_identity);
-    }
-    let shared_build = metadata
-        .target_directory
-        .join("excra")
-        .join(format!("build-{:016x}", build_identity.finish()));
+    // Share Cargo's project build directory so compiled dependency artifacts
+    // are reused bidirectionally with `cargo check` / `cargo build`. Isolate
+    // intermediates only when Cargo's own fingerprints cannot track our
+    // self-wrapper routing env vars or edited `@response` file contents.
+    let shared_build: PathBuf = if compiler.workspace_enabled() || !response_files.is_empty() {
+        let mut build_identity = std::collections::hash_map::DefaultHasher::new();
+        (env!("CARGO_PKG_VERSION"), "build-v2").hash(&mut build_identity);
+        rustc_version.hash(&mut build_identity);
+        compiler.hash(&mut build_identity);
+        response_hash.hash(&mut build_identity);
+        for name in [
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            name.hash(&mut build_identity);
+            std::env::var_os(name).hash(&mut build_identity);
+        }
+        metadata
+            .target_directory
+            .join("excra")
+            .join(format!("build-{:016x}", build_identity.finish()))
+            .into_std_path_buf()
+    } else {
+        metadata
+            .build_directory
+            .as_deref()
+            .unwrap_or(metadata.target_directory.as_path())
+            .as_std_path()
+            .to_path_buf()
+    };
     fs::create_dir_all(&generation)
         .map_err(|error| format!("cannot create {generation}: {error}"))?;
     let generation_lock = fs::File::options()
@@ -357,7 +373,7 @@ pub(crate) fn generate(
         cargo_graph::isolate_artifacts_split(
             &mut command,
             generation.join("build").as_std_path(),
-            shared_build.as_std_path(),
+            &shared_build,
         );
         if let Some(target) = target {
             command.args(["--target", target]);
@@ -483,23 +499,10 @@ fn hash_closure_lockfile(
     }
 }
 
-fn hash_response_files<'a>(
-    directories: impl Iterator<Item = &'a Path> + Clone,
-    configuration: &CargoConfig,
-    target_flags: &[(std::ffi::OsString, std::ffi::OsString)],
-    identity: &mut impl Hasher,
-) {
-    // Cargo probes the compiler from the project directory and compiles
-    // dependencies from their package directories. Read absolute files once.
-    for path in cargo_graph::collect_response_files(directories, configuration, target_flags) {
-        path.hash(identity);
-        cargo_graph::hash_file(&path, identity);
-    }
-}
-
 fn documentation_manifest(
     index: &MetadataIndex<'_>,
     resolver: &str,
+    dev_profile: Option<&toml::Table>,
     units: &[&Unit],
     package: &Package,
     host: bool,
@@ -512,10 +515,11 @@ fn documentation_manifest(
     for (pos, unit) in units.iter().enumerate() {
         first_position.entry(&unit.package).or_insert(pos);
     }
+    let profile_section = dev_profile_section(dev_profile, units, index);
     let mut manifest = format!(
         "[package]\nname = \"excra-doc\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
          [lib]\npath = \"lib.rs\"\n[workspace]\nresolver = {}\n\
-         [profile.dev]\ndebug = 0\n\
+         {profile_section}\
          [dependencies]\n\
          documented = {{ package = {}, {}, default-features = false, features = {} }}\n",
         quoted(resolver),
@@ -560,20 +564,35 @@ fn documentation_manifest(
     Ok(manifest)
 }
 
-pub(crate) fn resolver_version(metadata: &Metadata) -> Result<String, String> {
+pub(crate) struct WorkspaceManifestSettings {
+    pub(crate) resolver_version: String,
+    pub(crate) dev_profile: Option<toml::Table>,
+}
+
+pub(crate) fn workspace_manifest_settings(
+    metadata: &Metadata,
+) -> Result<WorkspaceManifestSettings, String> {
     let manifest = metadata.workspace_root.join("Cargo.toml");
     let contents = fs::read_to_string(&manifest)
         .map_err(|error| format!("cannot read workspace manifest: {error}"))?;
     let manifest_table = contents
         .parse::<toml::Table>()
         .map_err(|error| format!("cannot parse workspace manifest: {error}"))?;
+    let dev_profile = manifest_table
+        .get("profile")
+        .and_then(|profile| profile.get("dev"))
+        .and_then(toml::Value::as_table)
+        .cloned();
     for section in ["workspace", "package"] {
         if let Some(resolver) = manifest_table
             .get(section)
             .and_then(|section| section.get("resolver"))
             .and_then(toml::Value::as_str)
         {
-            return Ok(resolver.to_string());
+            return Ok(WorkspaceManifestSettings {
+                resolver_version: resolver.to_string(),
+                dev_profile,
+            });
         }
     }
     let edition = metadata
@@ -581,12 +600,132 @@ pub(crate) fn resolver_version(metadata: &Metadata) -> Result<String, String> {
         .iter()
         .find(|package| package.manifest_path == manifest)
         .map(|package| package.edition.as_str());
-    Ok(match edition {
+    let resolver_version = match edition {
         Some("2024") => "3",
         Some("2021") => "2",
         _ => "1",
     }
-    .to_string())
+    .to_string();
+    Ok(WorkspaceManifestSettings {
+        resolver_version,
+        dev_profile,
+    })
+}
+
+fn dev_profile_section(
+    dev_profile: Option<&toml::Table>,
+    units: &[&Unit],
+    index: &MetadataIndex<'_>,
+) -> String {
+    let Some(dev_profile) = dev_profile else {
+        return String::new();
+    };
+    let mut filtered = dev_profile.clone();
+    if let Some(toml::Value::Table(packages)) = filtered.get_mut("package") {
+        packages.retain(|spec, _| profile_package_spec_matches(spec, units, index));
+        if packages.is_empty() {
+            filtered.remove("package");
+        }
+    }
+    if filtered.is_empty() {
+        return String::new();
+    }
+    let mut dev = toml::Table::new();
+    dev.insert("dev".into(), toml::Value::Table(filtered));
+    let mut profile = toml::Table::new();
+    profile.insert("profile".into(), toml::Value::Table(dev));
+    let mut rendered = profile.to_string();
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered
+}
+
+fn profile_package_spec_matches(spec: &str, units: &[&Unit], index: &MetadataIndex<'_>) -> bool {
+    if spec == "*" {
+        return true;
+    }
+    let (url_part, name, version) = parse_profile_package_spec(spec);
+    units.iter().any(|unit| {
+        let Some(package) = index.package(&unit.package) else {
+            return false;
+        };
+        if name.is_some_and(|expected| package.name.as_str() != expected) {
+            return false;
+        }
+        if version
+            .is_some_and(|expected| !version_spec_matches(&package.version.to_string(), expected))
+        {
+            return false;
+        }
+        let Some(url) = url_part else {
+            return true;
+        };
+        let normalized_url = normalize_spec_url(url);
+        let source_matches = package.source.as_ref().is_some_and(|source| {
+            let raw = source.repr.as_str();
+            let stripped = raw
+                .strip_prefix("registry+")
+                .or_else(|| raw.strip_prefix("sparse+"))
+                .or_else(|| raw.strip_prefix("git+"))
+                .unwrap_or(raw);
+            let base = stripped.split(['?', '#']).next().unwrap_or(stripped);
+            normalize_spec_url(base) == normalized_url || normalize_spec_url(raw) == normalized_url
+        });
+        let path_matches = package.source.is_none()
+            && url::Url::parse(url.strip_prefix("path+").unwrap_or(url))
+                .ok()
+                .and_then(|parsed| parsed.to_file_path().ok())
+                .is_some_and(|spec_dir| {
+                    package
+                        .manifest_path
+                        .parent()
+                        .is_some_and(|dir| dir.as_std_path() == spec_dir)
+                });
+        source_matches || path_matches
+    })
+}
+
+fn parse_profile_package_spec(spec: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
+    if spec.contains("://") {
+        let Some((url, fragment)) = spec.split_once('#') else {
+            return (Some(spec), url_last_segment(spec), None);
+        };
+        if let Some((name, version)) = fragment.split_once(['@', ':']) {
+            return (Some(url), Some(name), Some(version));
+        }
+        if fragment
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            return (Some(url), url_last_segment(url), Some(fragment));
+        }
+        return (Some(url), Some(fragment), None);
+    }
+    match spec.split_once(['@', ':']) {
+        Some((name, version)) => (None, Some(name), Some(version)),
+        None => (None, Some(spec), None),
+    }
+}
+
+fn url_last_segment(url: &str) -> Option<&str> {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    let segment = base.trim_end_matches('/').rsplit('/').next()?;
+    let name = segment.strip_suffix(".git").unwrap_or(segment);
+    (!name.is_empty()).then_some(name)
+}
+
+fn normalize_spec_url(url: &str) -> &str {
+    let trimmed = url.trim_end_matches('/');
+    trimmed.strip_suffix(".git").unwrap_or(trimmed)
+}
+
+fn version_spec_matches(actual: &str, requested: &str) -> bool {
+    actual == requested
+        || actual
+            .strip_prefix(requested)
+            .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('+'))
 }
 
 fn quoted(value: &str) -> String {
@@ -5446,34 +5585,158 @@ mod tests {
     }
 
     #[test]
-    fn resolver_defaults_follow_workspace_root_edition_and_virtual_workspaces() {
+    fn workspace_settings_follow_edition_virtual_workspaces_and_dev_profile() {
         let dir = tempfile::TempDir::new().unwrap();
         let manifest = dir.path().join("Cargo.toml");
         fs::write(dir.path().join("lib.rs"), "").unwrap();
         for (edition, resolver) in [("2018", "1"), ("2021", "2"), ("2024", "3")] {
             fs::write(&manifest, format!(
-                "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n"
+                "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n[profile.dev]\nopt-level = 1\n"
             )).unwrap();
             let mut metadata = MetadataCommand::new()
                 .manifest_path(&manifest)
                 .no_deps()
                 .exec()
                 .unwrap();
-            assert_eq!(resolver_version(&metadata).unwrap(), resolver);
+            let settings = workspace_manifest_settings(&metadata).unwrap();
+            assert_eq!(settings.resolver_version, resolver);
+            assert_eq!(
+                settings
+                    .dev_profile
+                    .as_ref()
+                    .and_then(|profile| profile.get("opt-level"))
+                    .and_then(toml::Value::as_integer),
+                Some(1)
+            );
             metadata.packages.clear();
-            assert_eq!(resolver_version(&metadata).unwrap(), "1");
+            assert_eq!(
+                workspace_manifest_settings(&metadata)
+                    .unwrap()
+                    .resolver_version,
+                "1"
+            );
             fs::write(&manifest, "[broken").unwrap();
             assert!(
-                resolver_version(&metadata)
-                    .unwrap_err()
+                workspace_manifest_settings(&metadata)
+                    .err()
+                    .unwrap()
                     .contains("cannot parse workspace manifest")
             );
             metadata.workspace_root = dir.path().join("missing").to_str().unwrap().into();
             assert!(
-                resolver_version(&metadata)
-                    .unwrap_err()
+                workspace_manifest_settings(&metadata)
+                    .err()
+                    .unwrap()
                     .contains("cannot read workspace manifest")
             );
         }
+    }
+
+    #[test]
+    fn dev_profile_section_mirrors_settings_and_filters_package_specs() {
+        let metadata = MetadataCommand::new().exec().unwrap();
+        let index = MetadataIndex::new(&metadata);
+        let syn_pkg = metadata
+            .packages
+            .iter()
+            .find(|pkg| pkg.name == "syn")
+            .unwrap();
+        let root_pkg = metadata.root_package().unwrap();
+        let syn_unit = Unit {
+            package: syn_pkg.id.clone(),
+            host: false,
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        let root_unit = Unit {
+            package: root_pkg.id.clone(),
+            host: false,
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        let units = [&syn_unit, &root_unit];
+
+        assert_eq!(dev_profile_section(None, &units, &index), "");
+
+        let only_unmatched: toml::Table = "[package.unmatched]\nopt-level = 2\n".parse().unwrap();
+        assert_eq!(
+            dev_profile_section(Some(&only_unmatched), &units, &index),
+            ""
+        );
+
+        let syn_ver = syn_pkg.version.to_string();
+        let syn_major = syn_pkg.version.major.to_string();
+        let root_dir = root_pkg.manifest_path.parent().unwrap();
+        let raw_profile = format!(
+            "debug = 1\n\
+             [build-override]\n\
+             opt-level = 2\n\
+             [package.\"*\"]\n\
+             opt-level = 3\n\
+             [package.syn]\n\
+             opt-level = 1\n\
+             [package.\"syn@{syn_major}\"]\n\
+             debug = 0\n\
+             [package.\"syn:{syn_ver}\"]\n\
+             overflow-checks = false\n\
+             [package.\"syn@99\"]\n\
+             opt-level = 0\n\
+             [package.\"https://github.com/rust-lang/crates.io-index#syn@{syn_ver}\"]\n\
+             debug = false\n\
+             [package.\"https://github.com/rust-lang/crates.io-index#syn\"]\n\
+             debug = true\n\
+             [package.\"https://example.invalid/repo#syn\"]\n\
+             opt-level = 0\n\
+             [package.\"file://{root_dir}#{root_ver}\"]\n\
+             opt-level = 1\n\
+             [package.\"file://{root_dir}\"]\n\
+             debug = 2\n\
+             [package.unrelated_member]\n\
+             opt-level = 0\n",
+            root_ver = root_pkg.version,
+        );
+        let table: toml::Table = raw_profile.parse().unwrap();
+        let rendered = dev_profile_section(Some(&table), &units, &index);
+        let parsed: toml::Table = rendered.parse().unwrap();
+        let dev = parsed["profile"]["dev"].as_table().unwrap();
+        assert_eq!(dev["debug"].as_integer(), Some(1));
+        assert_eq!(dev["build-override"]["opt-level"].as_integer(), Some(2));
+        let packages = dev["package"].as_table().unwrap();
+        assert!(packages.contains_key("*"));
+        assert!(packages.contains_key("syn"));
+        assert!(packages.contains_key(&format!("syn@{syn_major}")));
+        assert!(packages.contains_key(&format!("syn:{syn_ver}")));
+        assert!(packages.contains_key(&format!(
+            "https://github.com/rust-lang/crates.io-index#syn@{syn_ver}"
+        )));
+        assert!(packages.contains_key("https://github.com/rust-lang/crates.io-index#syn"));
+        assert!(packages.contains_key(&format!("file://{root_dir}#{}", root_pkg.version)));
+        assert!(packages.contains_key(&format!("file://{root_dir}")));
+        assert!(!packages.contains_key("syn@99"));
+        assert!(!packages.contains_key("https://example.invalid/repo#syn"));
+        assert!(!packages.contains_key("unrelated_member"));
+
+        // Non-unit package ID and git URL fragment variants.
+        let missing_unit = Unit {
+            package: PackageId {
+                repr: "missing".into(),
+            },
+            host: false,
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        assert!(!profile_package_spec_matches(
+            "syn",
+            &[&missing_unit],
+            &index
+        ));
+        assert_eq!(
+            parse_profile_package_spec("https://example.com/org/my-crate.git#1.2"),
+            (
+                Some("https://example.com/org/my-crate.git"),
+                Some("my-crate"),
+                Some("1.2")
+            )
+        );
     }
 }

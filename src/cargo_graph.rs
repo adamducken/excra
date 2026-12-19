@@ -207,6 +207,14 @@ pub(crate) fn target_flag_env_vars() -> Vec<(OsString, OsString)> {
     target_flags
 }
 
+pub(crate) fn dev_profile_env_vars() -> Vec<(OsString, OsString)> {
+    let mut profile_vars = std::env::vars_os()
+        .filter(|(name, _)| name.to_string_lossy().starts_with("CARGO_PROFILE_DEV_"))
+        .collect::<Vec<_>>();
+    profile_vars.sort();
+    profile_vars
+}
+
 pub(crate) fn hash_rustc_executables(
     manifest: &Path,
     configuration: &CargoConfig,
@@ -261,7 +269,7 @@ pub(crate) fn session_cache_key(
         return None;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (env!("CARGO_PKG_VERSION"), "session-v1").hash(&mut hasher);
+    (env!("CARGO_PKG_VERSION"), "session-v2").hash(&mut hasher);
     manifest.hash(&mut hasher);
     selected.manifest_path.hash(&mut hasher);
     package_spec(selected).hash(&mut hasher);
@@ -272,6 +280,7 @@ pub(crate) fn session_cache_key(
     resolver_version.hash(&mut hasher);
     targeted.hash(&mut hasher);
     base.target_directory.hash(&mut hasher);
+    base.build_directory.hash(&mut hasher);
     lockfile.hash(&mut hasher);
     if !hash_file(&lockfile, &mut hasher) {
         return None;
@@ -501,6 +510,7 @@ pub(crate) struct CargoSession {
     pub(crate) target: Option<String>,
     pub(crate) config: CargoConfig,
     pub(crate) resolver_version: String,
+    pub(crate) dev_profile: Option<toml::Table>,
     pub(crate) targeted: bool,
     pub(crate) compiler: Context,
     pub(crate) rustc_version: String,
@@ -829,7 +839,10 @@ pub(crate) fn isolate_artifacts_split(
     build_directory: &Path,
 ) {
     // Cargo 1.91 and later separate intermediates (CARGO_BUILD_BUILD_DIR) from
-    // final outputs (--target-dir, including doc/). Older Cargo ignores the env.
+    // final outputs (--target-dir, including doc/). Documentation commands pass
+    // the project's shared build directory so Cargo reuses compiled artifacts
+    // while keeping rendered HTML/Markdown isolated per cache key. Older Cargo
+    // ignores CARGO_BUILD_BUILD_DIR and keeps both under --target-dir.
     command
         .arg("--target-dir")
         .arg(target_directory)

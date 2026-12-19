@@ -562,7 +562,7 @@ fn external_build_only_packages_are_documented_in_isolation() {
 }
 
 #[test]
-fn configured_build_directory_does_not_receive_excra_artifacts() {
+fn configured_build_directory_is_shared_for_docs_while_probes_stay_isolated() {
     let dir = project();
     let root = dir.path();
     fs::create_dir(root.join(".cargo")).unwrap();
@@ -573,33 +573,48 @@ fn configured_build_directory_does_not_receive_excra_artifacts() {
     .unwrap();
     let report = success(query(root, "use alias::Record;", &[]));
     let page = paths(&report, "source: ").remove(0);
-    let doc_build = page.ancestors().nth(3).unwrap().to_path_buf();
+    let doc_target = page.ancestors().nth(3).unwrap().to_path_buf();
+    let shared_build = root.join("shared-build");
     let probe_build = root.join("target/excra/platform");
-    let shared_doc_build = fs::read_dir(root.join("target/excra"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("build-"))
-                && path.join("debug/.fingerprint").is_dir()
-        })
-        .unwrap_or(doc_build);
-    for (build, prefix) in [(shared_doc_build, "api-"), (probe_build, "excra-platform-")] {
-        let fingerprints = build.join("debug/.fingerprint");
-        let mut entries = fs::read_dir(&fingerprints)
-            .unwrap_or_else(|error| panic!("{}: {error}", fingerprints.display()));
-        assert!(
-            entries.any(|entry| entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(prefix)),
-            "{} has no {prefix} fingerprint",
-            fingerprints.display()
-        );
-    }
-    assert!(!root.join("shared-build").exists());
+    assert!(
+        !fs::read_dir(root.join("target/excra"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("build-")),
+        "shared-target must not create target/excra/build-*"
+    );
+    assert!(
+        !doc_target.join("debug/.fingerprint").exists() && !doc_target.join("debug/deps").exists(),
+        "isolated doc target must not store compiled debug intermediates"
+    );
+    let shared_fingerprints = shared_build.join("debug/.fingerprint");
+    let shared_names = fs::read_dir(&shared_fingerprints)
+        .unwrap_or_else(|error| panic!("{}: {error}", shared_fingerprints.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        shared_names.iter().any(|name| name.starts_with("api-")),
+        "{} has no api- fingerprint: {shared_names:?}",
+        shared_fingerprints.display()
+    );
+    assert!(
+        !shared_names
+            .iter()
+            .any(|name| name.starts_with("excra-platform-")),
+        "shared build directory must not receive excra-platform probes: {shared_names:?}"
+    );
+    let probe_fingerprints = probe_build.join("debug/.fingerprint");
+    let mut probe_entries = fs::read_dir(&probe_fingerprints)
+        .unwrap_or_else(|error| panic!("{}: {error}", probe_fingerprints.display()));
+    assert!(
+        probe_entries.any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("excra-platform-")),
+        "{} has no excra-platform- fingerprint",
+        probe_fingerprints.display()
+    );
 }
 
 #[test]
@@ -6035,4 +6050,195 @@ pub use theme::*;
     assert!(report.contains("pub trait Disableable"), "{report}");
     assert!(report.contains("pub struct Button"), "{report}");
     assert!(report.contains("pub struct Theme"), "{report}");
+}
+
+fn init_git_repo(dir: &Path) {
+    for args in [
+        vec!["init", "--initial-branch", "main"],
+        vec!["add", "."],
+        vec![
+            "-c",
+            "user.name=Excra Test",
+            "-c",
+            "user.email=excra@example.invalid",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    ] {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+fn git_dependency_fixture() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let count_file = dir.path().join("leaf-build-count");
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"git-leaf\", \"git-api\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &repo,
+        "git-leaf",
+        "[package]\nname = \"git-leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "/// Leaf value.\npub struct Leaf(pub u8);\n",
+    );
+    fs::write(
+        repo.join("git-leaf/build.rs"),
+        format!(
+            r#"
+fn main() {{
+    println!("cargo:rerun-if-changed=build.rs");
+    let path = std::path::Path::new({:?});
+    let prev = std::fs::read_to_string(path).unwrap_or_default();
+    std::fs::write(path, format!("{{prev}}built\n")).unwrap();
+}}
+"#,
+            count_file
+        ),
+    )
+    .unwrap();
+    member(
+        &repo,
+        "git-api",
+        "[package]\nname = \"git-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngit-leaf = { path = \"../git-leaf\" }\n",
+        "/// API wrapper.\npub fn make() -> git_leaf::Leaf { git_leaf::Leaf(1) }\n",
+    );
+    init_git_repo(&repo);
+    let url = url::Url::from_directory_path(&repo).unwrap();
+    let cargo_home = dir.path().join("cargo-home");
+    let root = dir.path().join("consumer");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["app", "unrelated-member"]
+resolver = "3"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.unrelated-member]
+opt-level = 0
+"#,
+    )
+    .unwrap();
+    member(
+        &root,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngit-api = {{ git = \"{url}\" }}\n"
+        ),
+        "pub fn use_api() { let _ = git_api::make(); }\n",
+    );
+    member(
+        &root,
+        "unrelated-member",
+        "[package]\nname = \"unrelated-member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub fn unused() {}\n",
+    );
+    (dir, root, cargo_home, count_file)
+}
+
+#[test]
+fn shared_target_reuses_cargo_check_artifacts_and_mirrors_workspace_dev_profile() {
+    let (_dir, root, cargo_home, count_file) = git_dependency_fixture();
+    let checked = Command::new("cargo")
+        .args(["check", "--package", "app"])
+        .current_dir(&root)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_NET_OFFLINE", "false")
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
+
+    let mut command = query_command(&root, "use git_api::make;", &["--package", "app"]);
+    command.env("CARGO_HOME", &cargo_home);
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let report = success(output);
+    assert!(report.contains("pub fn make()"), "{report}");
+    assert!(stderr.contains("Documenting git-api"), "{stderr}");
+    assert!(
+        !stderr.contains("Compiling git-leaf") && !stderr.contains("Checking git-leaf"),
+        "excra should reuse git-leaf from cargo check's target dir:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("did not match any packages"),
+        "unrelated workspace profile package overrides should be filtered:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap(),
+        "built\n",
+        "git-leaf build.rs must not re-run during excra"
+    );
+    assert!(
+        !fs::read_dir(root.join("target/excra"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("build-")),
+        "shared-target must not create target/excra/build-*"
+    );
+
+    let rechecked = Command::new("cargo")
+        .args(["check", "--offline", "--locked", "--package", "app"])
+        .current_dir(&root)
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+    assert!(rechecked.status.success(), "{rechecked:?}");
+    let recheck_stderr = String::from_utf8_lossy(&rechecked.stderr);
+    assert!(
+        !recheck_stderr.contains("Compiling") && !recheck_stderr.contains("Checking"),
+        "excra must not invalidate subsequent cargo check:\n{recheck_stderr}"
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
+}
+
+#[test]
+fn shared_target_excra_warms_subsequent_cargo_check() {
+    let (_dir, root, cargo_home, count_file) = git_dependency_fixture();
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile"])
+        .current_dir(&root)
+        .env("CARGO_HOME", &cargo_home)
+        .env("CARGO_NET_OFFLINE", "false")
+        .output()
+        .unwrap();
+    assert!(lock.status.success(), "{lock:?}");
+
+    let mut command = query_command(&root, "use git_api::make;", &["--package", "app"]);
+    command.env("CARGO_HOME", &cargo_home);
+    let report = success(command.output().unwrap());
+    assert!(report.contains("pub fn make()"), "{report}");
+    assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
+
+    let checked = Command::new("cargo")
+        .args(["check", "--offline", "--locked", "--package", "app"])
+        .current_dir(&root)
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let check_stderr = String::from_utf8_lossy(&checked.stderr);
+    assert!(
+        !check_stderr.contains("Compiling git-leaf") && !check_stderr.contains("Checking git-leaf"),
+        "cargo check should reuse git-leaf built by excra:\n{check_stderr}"
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
 }
