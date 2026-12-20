@@ -7192,3 +7192,209 @@ debug-assertions = true
     assert!(report.contains("pub struct ExternalNoDebug;"), "{report}");
     assert!(report.contains("pub struct SpecificWithDebug;"), "{report}");
 }
+
+#[test]
+fn cross_context_queries_emit_valid_matches_when_other_contexts_miss() {
+    // Normal-only, build-only, shared, and absent items under --include-build.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nbuild = []\n",
+        "#[cfg(feature = \"build\")] pub struct BuildOnly;\n\
+         #[cfg(not(feature = \"build\"))] pub struct NormalOnly;\n\
+         pub struct Shared;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndep = { path = \"../dep\" }\n\
+         [build-dependencies]\ndep = { path = \"../dep\", features = [\"build\"] }\n",
+        "pub use dep::{NormalOnly, Shared};\n",
+    );
+    fs::write(
+        root.join("app/build.rs"),
+        "fn main() { let _ = (dep::BuildOnly, dep::Shared); }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let normal_only = success(query(root, "use dep::NormalOnly;", &["--include-build"]));
+    assert!(
+        normal_only.contains("dependency: normal\n"),
+        "{normal_only}"
+    );
+    assert!(!normal_only.contains("dependency: build"), "{normal_only}");
+    assert!(
+        normal_only.contains("pub struct NormalOnly;"),
+        "{normal_only}"
+    );
+
+    let build_only = success(query(root, "use dep::BuildOnly;", &["--include-build"]));
+    assert!(build_only.contains("dependency: build\n"), "{build_only}");
+    assert!(!build_only.contains("dependency: normal"), "{build_only}");
+    assert!(build_only.contains("pub struct BuildOnly;"), "{build_only}");
+
+    let shared = success(query(root, "use dep::Shared;", &["--include-build"]));
+    assert!(shared.contains("dependency: normal\n"), "{shared}");
+    assert!(shared.contains("dependency: build\n"), "{shared}");
+    assert_eq!(paths(&shared, "source: ").len(), 2, "{shared}");
+
+    let combined = success(query(
+        root,
+        "use dep::{NormalOnly, BuildOnly, Shared};",
+        &["--include-build"],
+    ));
+    assert_eq!(paths(&combined, "source: ").len(), 4, "{combined}");
+
+    assert!(failure(query(root, "use dep::Absent;", &["--include-build"])).contains("not found"));
+    assert!(
+        failure(query(
+            root,
+            "use dep::{NormalOnly, Absent};",
+            &["--include-build"]
+        ))
+        .contains("not found")
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn offline_tree_retries_after_initial_metadata_fetch_without_changing_lockfile() {
+    // Delayed full metadata must not lose the race against speculative offline tree.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    member(
+        &repo,
+        "git-api",
+        "[package]\nname = \"git-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Fetched;\n",
+    );
+    let crate_dir = repo.join("git-api");
+    init_git_repo(&crate_dir);
+    let url = url::Url::from_directory_path(&crate_dir).unwrap();
+
+    let initial_home = dir.path().join("initial-home");
+    let root = dir.path().join("consumer");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &root,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngit-api = {{ git = \"{url}\" }}\n"
+        ),
+        "pub use git_api::Fetched;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile"])
+            .current_dir(&root)
+            .env("CARGO_HOME", &initial_home)
+            .env("CARGO_NET_OFFLINE", "false")
+            .output()
+            .unwrap(),
+    );
+    let lock_before = fs::read(root.join("Cargo.lock")).unwrap();
+
+    // Forwarding cargo script delays full `metadata` (without `--no-deps`) by 0.5s
+    // so the concurrent `tree --offline` reliably runs first.
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let wrapper = bin.join("cargo");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$1" = "metadata" ]; then
+  no_deps=0
+  for arg in "$@"; do
+    if [ "$arg" = "--no-deps" ]; then
+      no_deps=1
+    fi
+  done
+  if [ "$no_deps" = "0" ]; then
+    sleep 0.5
+  fi
+fi
+exec "$EXCRA_REAL_CARGO" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let empty_home = dir.path().join("empty-home");
+    let path = std::env::var_os("PATH").unwrap();
+    let mut command = query_command(&root, "use git_api::Fetched;", &[]);
+    command
+        .env("CARGO_HOME", &empty_home)
+        .env("CARGO_NET_OFFLINE", "false")
+        .env("EXCRA_REAL_CARGO", env!("CARGO"))
+        .env(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+        );
+    let report = success(command.output().unwrap());
+    assert!(report.contains("pub struct Fetched;"), "{report}");
+    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), lock_before);
+}
+
+#[test]
+fn custom_library_name_takes_precedence_over_standard_library_diagnostic() {
+    // A dependency with `[lib] name = "core"` (no Cargo rename) must
+    // resolve as `core`, not trigger the standard-library diagnostic.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"custom\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "custom",
+        "[package]\nname = \"custom\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nname = \"core\"\n",
+        "pub struct NotBuiltin;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncustom = { path = \"../custom\" }\n",
+        "pub use core::NotBuiltin;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let report = success(query(root, "use core::NotBuiltin;", &[]));
+    assert!(report.contains("crate: core\n"), "{report}");
+    assert!(report.contains("pub struct NotBuiltin;"), "{report}");
+
+    assert!(
+        failure(query(root, "use custom::NotBuiltin;", &[])).contains("not a direct dependency")
+    );
+    assert!(failure(query(root, "use std::fmt::Debug;", &[])).contains("standard library"));
+}

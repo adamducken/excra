@@ -434,11 +434,6 @@ pub(crate) fn resolve_dependency<'a>(
 ) -> Result<Vec<ResolvedDependency<'a>>, ResolveError> {
     let crate_name = crate::imports::identifier_key(crate_name);
     let Some(entries) = dependencies.entries.get(crate_name.as_ref()) else {
-        if is_rust_library_crate(&crate_name) {
-            return Err(ResolveError::NotDirectDependency(format!(
-                "{crate_name} is part of the Rust standard library; use https://doc.rust-lang.org/{crate_name}/"
-            )));
-        }
         if let Some(excluded) = dependencies.excluded.get(crate_name.as_ref()) {
             let mut flags = Vec::new();
             if excluded.dev {
@@ -471,6 +466,11 @@ pub(crate) fn resolve_dependency<'a>(
             return Err(ResolveError::NotDirectDependency(format!(
                 "crate '{crate_name}' is not a direct dependency of the selected package for the active target (declared only for {}; retry with a matching `--target`)",
                 targets.join(", ")
+            )));
+        }
+        if is_rust_library_crate(&crate_name) {
+            return Err(ResolveError::NotDirectDependency(format!(
+                "{crate_name} is part of the Rust standard library; use https://doc.rust-lang.org/{crate_name}/"
             )));
         }
         return Err(ResolveError::NotDirectDependency(format!(
@@ -737,6 +737,9 @@ edition = "2024"
         let missing =
             resolve_dependency(&metadata.packages, &deps, "definitely_missing_crate").unwrap_err();
         assert!(missing.contains("not a direct dependency"));
+
+        let stdlib = resolve_dependency(&metadata.packages, &deps, "std").unwrap_err();
+        assert!(stdlib.contains("standard library"));
 
         let mut broken_deps = deps.clone();
         broken_deps.insert(

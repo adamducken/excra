@@ -86,19 +86,6 @@ fn run() -> Result<(), String> {
                 .into(),
         );
     }
-    for import in &imports {
-        let crate_key = imports::identifier_key(&import.crate_name);
-        if resolver::is_rust_library_crate(crate_key.as_ref())
-            && !selected.dependencies.iter().any(|dep| {
-                let alias = dep.rename.as_deref().unwrap_or(&dep.name).replace('-', "_");
-                imports::identifier_key(&alias) == crate_key
-            })
-        {
-            return Err(format!(
-                "{crate_key} is part of the Rust standard library; use https://doc.rust-lang.org/{crate_key}/"
-            ));
-        }
-    }
     let workspace_settings = rustdoc_html::workspace_manifest_settings(&base)?;
     let resolver_version = workspace_settings.resolver_version;
     let dev_profile = workspace_settings.dev_profile;
@@ -189,7 +176,12 @@ fn run() -> Result<(), String> {
             )
         });
         let metadata = metadata?;
-        let raw_tree = raw_tree?;
+        let raw_tree = match raw_tree {
+            Ok(raw_tree) => raw_tree,
+            Err(_) => {
+                cargo_graph::raw_tree(&manifest, &selected_manifest, &selected_spec, &tree_request)?
+            }
+        };
         let (target_probe, rustc_version, host_probe) = probes?;
         let target_platform = cargo_graph::parse_platform_output(&target_probe)?;
         let host_platform = if let Some(host_probe) = host_probe.as_deref() {
@@ -260,7 +252,7 @@ fn run() -> Result<(), String> {
     );
 
     let mut queries = Vec::new();
-    for import in &imports {
+    for (import_index, import) in imports.iter().enumerate() {
         for dependency in
             resolver::resolve_dependency(&metadata.packages, &dependencies, &import.crate_name)
                 .map_err(|error| error.to_string())?
@@ -287,7 +279,11 @@ fn run() -> Result<(), String> {
                     ));
                 }
             }
-            queries.extend(by_unit.into_iter().map(|(unit, dep)| (import, dep, unit)));
+            queries.extend(
+                by_unit
+                    .into_iter()
+                    .map(|(unit, dep)| (import_index, import, dep, unit)),
+            );
         }
     }
     struct ResolvedPage {
@@ -310,11 +306,12 @@ fn run() -> Result<(), String> {
 
     const MAX_EXTERNAL_HOPS: usize = 16;
 
+    let mut import_matched = vec![false; imports.len()];
     let mut reports = Vec::new();
     for build in [false, true] {
         let group = queries
             .iter()
-            .filter(|(_, dep, _)| (dep.contexts[0].kind == DependencyKind::Build) == build)
+            .filter(|(_, _, dep, _)| (dep.contexts[0].kind == DependencyKind::Build) == build)
             .collect::<Vec<_>>();
         if group.is_empty() {
             continue;
@@ -322,7 +319,7 @@ fn run() -> Result<(), String> {
         let mut results: Vec<Vec<ResolvedPage>> = (0..group.len()).map(|_| Vec::new()).collect();
         let mut pending = Vec::with_capacity(group.len());
         let mut dispatched = HashSet::new();
-        for (query_index, (import, _, unit)) in group.iter().enumerate() {
+        for (query_index, (_, import, _, unit)) in group.iter().enumerate() {
             let path = import
                 .segments
                 .iter()
@@ -372,7 +369,7 @@ fn run() -> Result<(), String> {
                 let mut resolved_local = Vec::with_capacity(batch.len());
                 let mut pages = Vec::with_capacity(batch.len());
                 for item in batch {
-                    let display_path = group[item.query_index].0.full_path();
+                    let display_path = group[item.query_index].1.full_path();
                     let outcome = lookup.find_target(
                         &crate_name,
                         &item.path,
@@ -437,7 +434,7 @@ fn run() -> Result<(), String> {
             }
         }
         let mut reports_for_group = Vec::with_capacity(group.len());
-        for (query_index, (import, dependency, _)) in group.into_iter().enumerate() {
+        for (query_index, (import_index, import, dependency, _)) in group.into_iter().enumerate() {
             let mut entries: Vec<ResolvedPage> = Vec::new();
             for entry in results[query_index].drain(..) {
                 if let Some(existing) = entries.iter_mut().find(|item| item.page == entry.page) {
@@ -447,10 +444,7 @@ fn run() -> Result<(), String> {
                 }
             }
             if entries.is_empty() {
-                return Err(format!(
-                    "item '{}' not found in rustdoc HTML",
-                    import.full_path()
-                ));
+                continue;
             }
             let mut seen_namespaces = 0u8;
             for entry in &entries {
@@ -490,9 +484,18 @@ fn run() -> Result<(), String> {
                     },
                 )?);
             }
+            import_matched[*import_index] = true;
             reports_for_group.push(rendered.join("\n"));
         }
         reports.extend(reports_for_group);
+    }
+    for (import_index, import) in imports.iter().enumerate() {
+        if !import_matched[import_index] {
+            return Err(format!(
+                "item '{}' not found in rustdoc HTML",
+                import.full_path()
+            ));
+        }
     }
     for glob in &parsed.skipped_globs {
         eprintln!("excra: note: skipped glob import '{glob}' (glob imports are not expanded)");
