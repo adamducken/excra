@@ -1,3 +1,4 @@
+use crate::sections::{self, Section, SectionFilter};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -48,7 +49,7 @@ pub(crate) struct Args {
     pub(crate) include_dev: bool,
     pub(crate) include_build: bool,
     pub(crate) all_markdown: bool,
-    pub(crate) no_blanket: bool,
+    pub(crate) section_filter: SectionFilter,
     pub(crate) feature_selection: FeatureSelection,
 }
 
@@ -77,7 +78,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
     let mut include_dev = false;
     let mut include_build = false;
     let mut all_markdown = false;
-    let mut no_blanket = false;
+    let mut section_filter = SectionFilter::default();
     let mut feature_selection = FeatureSelection::default();
     let mut use_line = None;
     let mut args = args.into_iter().peekable();
@@ -128,7 +129,26 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
             Some("--include-dev") => include_dev = true,
             Some("--include-build") => include_build = true,
             Some("--all-markdown") => all_markdown = true,
-            Some("--no-blanket") => no_blanket = true,
+            Some("--section") => {
+                let Some(value) = args.next() else {
+                    return Err("--section requires SECTIONS".to_string());
+                };
+                let value = unicode_value(value, "--section value")?;
+                let parsed = parse_section_list(&value, "--section")?;
+                section_filter.add_include(&parsed);
+            }
+            Some("--exclude") => {
+                let Some(value) = args.next() else {
+                    return Err("--exclude requires SECTIONS".to_string());
+                };
+                let value = unicode_value(value, "--exclude value")?;
+                let parsed = parse_section_list(&value, "--exclude")?;
+                section_filter.add_exclude(&parsed);
+            }
+            Some("--signatures-only") => section_filter.signatures_only = true,
+            Some("--no-blanket") => {
+                section_filter.add_exclude(&[Section::BlanketImplementations]);
+            }
             Some("--skill") => return Ok(ParsedCommand::Skill),
             Some("-h" | "--help") => return Ok(ParsedCommand::Help),
             Some(option) if option.starts_with('-') => {
@@ -152,6 +172,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
 
     feature_selection.features.sort();
     feature_selection.features.dedup();
+    section_filter.validate()?;
     let use_line = use_line.ok_or_else(usage)?;
     Ok(ParsedCommand::Run(Args {
         root,
@@ -162,9 +183,20 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
         include_dev,
         include_build,
         all_markdown,
-        no_blanket,
+        section_filter,
         feature_selection,
     }))
+}
+
+fn parse_section_list(value: &str, flag: &str) -> Result<Vec<Section>, String> {
+    let mut parsed = Vec::new();
+    for token in value.split([',', ' ']).filter(|token| !token.is_empty()) {
+        parsed.extend_from_slice(sections::parse_selector(token)?);
+    }
+    if parsed.is_empty() {
+        return Err(format!("{flag} requires at least one section"));
+    }
+    Ok(parsed)
 }
 
 fn unicode_value(value: OsString, label: &str) -> Result<String, String> {
@@ -178,7 +210,21 @@ fn starts_with_dash(value: &OsStr) -> bool {
 }
 
 pub(crate) fn usage() -> String {
-    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--no-blanket]\n  --skill          print agent instructions as Markdown\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)\n  --all-markdown   convert every HTML API page of the requested crate to Markdown\n  --no-blanket     omit `## Blanket Implementations` sections from stdout".to_string()
+    format!(
+        "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--section SECTIONS] [--exclude SECTIONS] [--signatures-only] [--no-blanket]\n\
+         \x20 --skill            print agent instructions as Markdown\n\
+         \x20 --consumer         select the library or binary of a package containing both a proc-macro and a binary\n\
+         \x20 --include-dev      include direct dev-dependencies (excluded by default)\n\
+         \x20 --include-build    include direct build-dependencies (excluded by default)\n\
+         \x20 --all-markdown     convert every HTML API page of the requested crate to Markdown\n\
+         \x20 --section          include only the listed official rustdoc sections (comma/space-separated, repeatable)\n\
+         \x20 --exclude          omit the listed official rustdoc sections from stdout (comma/space-separated, repeatable)\n\
+         \x20 --signatures-only  omit docblocks (prose descriptions and examples), keeping declarations and signatures\n\
+         \x20 --no-blanket       shorthand for --exclude blanket-implementations\n\
+         \n\
+         official rustdoc sections:\n{}",
+        sections::valid_sections_help()
+    )
 }
 
 #[cfg(test)]
@@ -218,7 +264,98 @@ mod tests {
         assert!(parsed.include_dev);
         assert!(parsed.include_build);
         assert!(parsed.all_markdown);
-        assert!(parsed.no_blanket);
+        assert!(parsed.section_filter.is_filtered());
+        assert!(
+            !parsed
+                .section_filter
+                .includes(Section::BlanketImplementations)
+        );
+        assert!(parsed.section_filter.includes(Section::Implementations));
+    }
+
+    #[test]
+    fn parses_section_exclude_and_signatures_only_flags() {
+        let parsed = args(&[
+            "use tokio::sync::Mutex;",
+            "--section",
+            "declaration,implementations",
+            "--section",
+            "required",
+            "--exclude",
+            "required-associated-consts",
+            "--signatures-only",
+        ])
+        .unwrap();
+
+        assert!(parsed.section_filter.signatures_only);
+        assert!(parsed.section_filter.includes(Section::Declaration));
+        assert!(parsed.section_filter.includes(Section::Implementations));
+        assert!(parsed.section_filter.includes(Section::RequiredMethods));
+        assert!(
+            parsed
+                .section_filter
+                .includes(Section::RequiredAssociatedTypes)
+        );
+        assert!(
+            !parsed
+                .section_filter
+                .includes(Section::RequiredAssociatedConsts)
+        );
+        assert!(!parsed.section_filter.includes(Section::Doc));
+        assert!(
+            !parsed
+                .section_filter
+                .includes(Section::TraitImplementations)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_contradictory_section_flags() {
+        assert!(
+            args(&["use serde::Serialize;", "--section"])
+                .unwrap_err()
+                .contains("--section requires SECTIONS")
+        );
+        assert!(
+            args(&["use serde::Serialize;", "--exclude"])
+                .unwrap_err()
+                .contains("--exclude requires SECTIONS")
+        );
+        assert!(
+            args(&["use serde::Serialize;", "--section", " , "])
+                .unwrap_err()
+                .contains("--section requires at least one section")
+        );
+        assert!(
+            args(&["use serde::Serialize;", "--exclude", ","])
+                .unwrap_err()
+                .contains("--exclude requires at least one section")
+        );
+        assert!(
+            args(&["use serde::Serialize;", "--section", "bogus"])
+                .unwrap_err()
+                .contains("unknown section 'bogus'")
+        );
+        assert!(
+            args(&[
+                "use serde::Serialize;",
+                "--section",
+                "blanket-implementations",
+                "--no-blanket",
+            ])
+            .unwrap_err()
+            .contains("--exclude removes all sections")
+        );
+        assert!(
+            args(&[
+                "use serde::Serialize;",
+                "--section",
+                "doc",
+                "--signatures-only",
+            ])
+            .unwrap_err()
+            .contains("--signatures-only omits docblocks")
+        );
     }
 
     #[test]

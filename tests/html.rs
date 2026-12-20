@@ -6462,3 +6462,258 @@ pub use visible_mod::*;
     assert!(report.contains("pub struct PrivateTuple"), "{report}");
     assert!(report.contains("pub struct InlinedType"), "{report}");
 }
+
+#[test]
+fn section_exclude_and_signatures_only_filter_official_rustdoc_boundaries() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+//! Crate overview prose for section tests.
+
+/// Buffer overview prose.
+///
+/// # Blanket Implementations
+///
+/// Prose paragraph mentioning blanket implementations.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Buffer {
+    /// Raw buffer length.
+    pub len: usize,
+}
+
+impl Buffer {
+    /// Creates an empty buffer.
+    pub fn empty() -> Self {
+        Self { len: 0 }
+    }
+}
+
+impl std::ops::Deref for Buffer {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        ""
+    }
+}
+
+/// Trait overview prose.
+pub trait Service {
+    /// Required associated const doc.
+    const KIND: u8;
+    /// Provided associated const doc.
+    const DEFAULT_KIND: u8 = 1;
+    /// Required associated type doc.
+    type Output;
+
+    /// Required method doc.
+    fn call(&self) -> Self::Output;
+
+    /// Provided method doc.
+    fn ping(&self) -> bool {
+        true
+    }
+}
+
+impl Service for u8 {
+    const KIND: u8 = 0;
+    type Output = u8;
+
+    fn call(&self) -> u8 {
+        *self
+    }
+}
+
+impl Service for Buffer {
+    const KIND: u8 = 1;
+    type Output = usize;
+
+    fn call(&self) -> usize {
+        self.len
+    }
+}
+
+/// Alias to Result.
+pub type BufferResult<T> = Result<T, Buffer>;
+"#,
+    )
+    .unwrap();
+
+    // Warm full cache first, then verify filtered queries work on cached docs and never truncate disk Markdown.
+    let full_buf = success(query(root, "use alias::Buffer;", &[]));
+    assert!(
+        full_buf.contains("## Blanket Implementations"),
+        "{full_buf}"
+    );
+    assert!(full_buf.contains("Methods from"), "{full_buf}");
+    assert!(!full_buf.contains("sections:"), "{full_buf}");
+
+    let decl_fields = success(query(
+        root,
+        "use alias::Buffer;",
+        &["--section", "declaration,fields"],
+    ));
+    assert!(
+        decl_fields.contains("sections: declaration, fields\n"),
+        "{decl_fields}"
+    );
+    assert!(
+        decl_fields.contains("omitted sections: doc, implementations, deref-methods, trait-implementations, auto-trait-implementations, blanket-implementations\n"),
+        "{decl_fields}"
+    );
+    assert!(decl_fields.contains("pub struct Buffer"), "{decl_fields}");
+    assert!(decl_fields.contains("Raw buffer length."), "{decl_fields}");
+    assert!(
+        !decl_fields.contains("Buffer overview prose."),
+        "{decl_fields}"
+    );
+    assert!(
+        !decl_fields.contains("Creates an empty buffer."),
+        "{decl_fields}"
+    );
+    assert!(!decl_fields.contains("Methods from"), "{decl_fields}");
+    assert!(
+        !decl_fields.contains("## Blanket Implementations"),
+        "{decl_fields}"
+    );
+    let buf_md = fs::read_to_string(paths(&decl_fields, "markdown: ").remove(0)).unwrap();
+    assert!(
+        buf_md.contains("## Blanket Implementations"),
+        "full cached markdown must remain intact"
+    );
+
+    // Exclude deref-methods and blanket-implementations while keeping docblock text mentioning "Blanket Implementations".
+    let excluded = success(query(
+        root,
+        "use alias::Buffer;",
+        &["--exclude", "deref-methods,blanket-implementations"],
+    ));
+    assert!(
+        excluded.contains("Prose paragraph mentioning blanket implementations."),
+        "{excluded}"
+    );
+    assert!(excluded.contains("pub fn empty() -> Self"), "{excluded}");
+    assert!(!excluded.contains("Methods from"), "{excluded}");
+    assert!(
+        !excluded.contains("\n## Blanket Implementations\n"),
+        "{excluded}"
+    );
+    assert!(
+        excluded.contains("omitted sections: deref-methods, blanket-implementations\n"),
+        "{excluded}"
+    );
+
+    // Signatures-only strips docblocks inside selected sections while keeping declarations and method signatures.
+    let sig_only = success(query(
+        root,
+        "use alias::Buffer;",
+        &[
+            "--section",
+            "declaration,implementations",
+            "--signatures-only",
+        ],
+    ));
+    assert!(sig_only.contains("detail: signatures-only\n"), "{sig_only}");
+    assert!(sig_only.contains("pub struct Buffer"), "{sig_only}");
+    assert!(sig_only.contains("pub fn empty() -> Self"), "{sig_only}");
+    assert!(!sig_only.contains("Creates an empty buffer."), "{sig_only}");
+
+    // Zero matched sections still returns heading and lists available omitted sections.
+    let zero_match = success(query(
+        root,
+        "use alias::Buffer;",
+        &["--section", "variants"],
+    ));
+    assert!(
+        zero_match.contains("sections: (none matched)\n"),
+        "{zero_match}"
+    );
+    assert!(zero_match.contains("# Struct Buffer"), "{zero_match}");
+    assert!(
+        zero_match.contains("omitted sections: declaration, doc"),
+        "{zero_match}"
+    );
+
+    // Trait composite group `required` and exclusions (`implementors,foreign-impls`).
+    let trait_req = success(query(
+        root,
+        "use alias::Service;",
+        &["--section", "declaration,required"],
+    ));
+    assert!(
+        trait_req.contains("sections: declaration, required-associated-consts, required-associated-types, required-methods\n"),
+        "{trait_req}"
+    );
+    assert!(
+        trait_req.contains("Required associated const doc."),
+        "{trait_req}"
+    );
+    assert!(
+        trait_req.contains("Required associated type doc."),
+        "{trait_req}"
+    );
+    assert!(trait_req.contains("Required method doc."), "{trait_req}");
+    assert!(!trait_req.contains("Provided method doc."), "{trait_req}");
+    assert!(
+        !trait_req.contains("Implementations on Foreign Types"),
+        "{trait_req}"
+    );
+    assert!(!trait_req.contains("## Implementors"), "{trait_req}");
+
+    let trait_excl = success(query(
+        root,
+        "use alias::Service;",
+        &["--exclude", "implementors,foreign-impls"],
+    ));
+    assert!(trait_excl.contains("Provided method doc."), "{trait_excl}");
+    assert!(trait_excl.contains("## Dyn Compatibility"), "{trait_excl}");
+    assert!(
+        !trait_excl.contains("Implementations on Foreign Types"),
+        "{trait_excl}"
+    );
+    assert!(!trait_excl.contains("## Implementors"), "{trait_excl}");
+
+    // Type alias `aliased-type` section isolation.
+    let alias_sec = success(query(
+        root,
+        "use alias::BufferResult;",
+        &["--section", "aliased-type"],
+    ));
+    assert!(
+        alias_sec.contains("sections: aliased-type\n"),
+        "{alias_sec}"
+    );
+    assert!(alias_sec.contains("## Aliased Type"), "{alias_sec}");
+    assert!(!alias_sec.contains("pub type BufferResult"), "{alias_sec}");
+    assert!(!alias_sec.contains("## Variants"), "{alias_sec}");
+
+    // Module composite group `items` combined with `--exclude structs`.
+    let mod_items = success(query(
+        root,
+        "use alias;",
+        &["--section", "items", "--exclude", "structs"],
+    ));
+    assert!(mod_items.contains("## Traits"), "{mod_items}");
+    assert!(mod_items.contains("## Type Aliases"), "{mod_items}");
+    assert!(!mod_items.contains("## Structs"), "{mod_items}");
+    assert!(
+        !mod_items.contains("Crate overview prose for section tests."),
+        "{mod_items}"
+    );
+
+    // Invalid and contradictory section flags fail fast with exit code 2.
+    assert!(
+        failure(query(root, "use alias::Buffer;", &["--section", "nope"]))
+            .contains("unknown section 'nope'")
+    );
+    assert!(
+        failure(query(
+            root,
+            "use alias::Buffer;",
+            &["--section", "doc", "--signatures-only"]
+        ))
+        .contains("--signatures-only omits docblocks")
+    );
+}

@@ -4,10 +4,12 @@ mod compiler;
 mod imports;
 mod resolver;
 mod rustdoc_html;
+mod sections;
 
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
 use cli::{Consumer, FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, MetadataIndex, ResolvedDependency, package_spec, select_package};
+use sections::{Section, SectionFilter};
 use std::collections::HashSet;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -292,6 +294,9 @@ fn run() -> Result<(), String> {
         page: PathBuf,
         markdown: PathBuf,
         content: String,
+        filtered: bool,
+        included_sections: Vec<Section>,
+        omitted_sections: Vec<Section>,
         namespaces: u8,
         package_id: PackageId,
     }
@@ -413,14 +418,17 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-                let markdown_contents = docs.ensure_markdown_pages(&pages)?;
+                let markdown_contents = docs.ensure_markdown_pages(&pages, &args.section_filter)?;
                 for (query_index, found) in resolved_local {
                     for (page, namespaces) in found {
-                        let (markdown, content) = &markdown_contents[&page];
+                        let page_md = &markdown_contents[&page];
                         results[query_index].push(ResolvedPage {
                             page,
-                            markdown: markdown.clone(),
-                            content: content.clone(),
+                            markdown: page_md.markdown.clone(),
+                            content: page_md.content.clone(),
+                            filtered: page_md.filtered,
+                            included_sections: page_md.included_sections.clone(),
+                            omitted_sections: page_md.omitted_sections.clone(),
                             namespaces,
                             package_id: package.id.clone(),
                         });
@@ -465,21 +473,20 @@ fn run() -> Result<(), String> {
                 let resolved_package = (entry.package_id != dependency.package.id)
                     .then(|| index.package(&entry.package_id))
                     .flatten();
-                let content = if args.no_blanket {
-                    strip_blanket_implementations(&entry.content)
-                } else {
-                    std::borrow::Cow::Borrowed(entry.content.as_str())
-                };
                 rendered.push(render_report(
                     root,
                     dependency,
                     resolved_package,
                     import,
                     &args.feature_selection,
+                    &args.section_filter,
                     &ReportPage {
                         page: &entry.page,
                         markdown: &entry.markdown,
-                        content: &content,
+                        content: &entry.content,
+                        filtered: entry.filtered,
+                        included_sections: &entry.included_sections,
+                        omitted_sections: &entry.omitted_sections,
                     },
                 )?);
             }
@@ -589,63 +596,43 @@ struct ReportPage<'a> {
     page: &'a Path,
     markdown: &'a Path,
     content: &'a str,
+    filtered: bool,
+    included_sections: &'a [Section],
+    omitted_sections: &'a [Section],
 }
 
-fn strip_blanket_implementations(markdown: &str) -> std::borrow::Cow<'_, str> {
-    if !markdown.contains("## Blanket Implementations") {
-        return std::borrow::Cow::Borrowed(markdown);
-    }
-    let mut out = String::with_capacity(markdown.len());
-    let mut fence: Option<(char, usize)> = None;
-    let mut skipping = false;
-    let mut stripped = false;
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let leading = trimmed.trim_start_matches(' ');
-        if let Some((ch, len)) = fence {
-            if leading.bytes().all(|b| b == ch as u8) && leading.len() >= len {
-                fence = None;
+fn format_section_metadata(
+    filter: &SectionFilter,
+    included: &[Section],
+    omitted: &[Section],
+) -> String {
+    let mut out = String::new();
+    if included.is_empty() {
+        out.push_str("sections: (none matched)\n");
+    } else {
+        out.push_str("sections: ");
+        for (index, section) in included.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
             }
-            if !skipping {
-                out.push_str(line);
-            }
-            continue;
+            out.push_str(section.canonical_name());
         }
-        if let Some(first) = leading.chars().next()
-            && matches!(first, '`' | '~')
-        {
-            let run = leading.chars().take_while(|&c| c == first).count();
-            if run >= 3 {
-                fence = Some((first, run));
-                if !skipping {
-                    out.push_str(line);
-                }
-                continue;
-            }
-        }
-        if skipping {
-            if trimmed.starts_with("## ") {
-                skipping = false;
-                out.push_str(line);
-            }
-            continue;
-        }
-        if trimmed == "## Blanket Implementations" {
-            skipping = true;
-            stripped = true;
-            continue;
-        }
-        out.push_str(line);
-    }
-    if !stripped {
-        return std::borrow::Cow::Borrowed(markdown);
-    }
-    let trimmed_end = out.trim_end();
-    if trimmed_end.len() < out.len() {
-        out.truncate(trimmed_end.len());
         out.push('\n');
     }
-    std::borrow::Cow::Owned(out)
+    if !omitted.is_empty() {
+        out.push_str("omitted sections: ");
+        for (index, section) in omitted.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(section.canonical_name());
+        }
+        out.push('\n');
+    }
+    if filter.signatures_only {
+        out.push_str("detail: signatures-only\n");
+    }
+    out
 }
 
 fn render_report(
@@ -654,6 +641,7 @@ fn render_report(
     resolved_package: Option<&Package>,
     import: &imports::ImportPath,
     features: &FeatureSelection,
+    section_filter: &SectionFilter,
     doc: &ReportPage<'_>,
 ) -> Result<String, String> {
     if doc.content.trim().is_empty() {
@@ -673,8 +661,13 @@ fn render_report(
     let reexported = resolved_package
         .map(|pkg| format!("re-exported from: {} {}\n", pkg.name, pkg.version))
         .unwrap_or_default();
+    let section_metadata = if doc.filtered {
+        format_section_metadata(section_filter, doc.included_sections, doc.omitted_sections)
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "crate: {}\nversion: {}\n{reexported}package: {}\ndependency: {contexts}\nroot features: {}\nimport: use {path};\nsource: {}\nmarkdown: {}\n\n{}",
+        "crate: {}\nversion: {}\n{reexported}package: {}\ndependency: {contexts}\nroot features: {}\nimport: use {path};\nsource: {}\nmarkdown: {}\n{section_metadata}\n{}",
         dependency.target.name.replace('-', "_"),
         dependency.package.version,
         root.name,
@@ -687,23 +680,30 @@ fn render_report(
 
 #[cfg(test)]
 mod tests {
-    use super::strip_blanket_implementations;
+    use super::format_section_metadata;
+    use crate::sections::{Section, SectionFilter};
 
     #[test]
-    fn strip_blanket_implementations_respects_fences_and_following_sections() {
-        let plain = "# Struct Foo\n\n## Fields\n\n`x: u8`\n";
-        assert_eq!(strip_blanket_implementations(plain), plain);
-
-        let in_fence = "# Struct Foo\n\n```markdown\n## Blanket Implementations\nkeep\n```\n\n~~~text\n## Blanket Implementations\nkeep2\n~~~\n";
-        assert_eq!(strip_blanket_implementations(in_fence), in_fence);
-
-        let with_blanket = "# Struct Foo\n\n## Auto Trait Implementations\n\n### `impl Send for Foo`\n\n## Blanket Implementations\n\n### `impl<T> Any for T`\n\n```rust\n## Not A Heading\n```\n\n## Custom Tail\n\nTail text.\n";
+    fn formats_filtered_section_metadata() {
+        let filter = SectionFilter {
+            signatures_only: true,
+            ..Default::default()
+        };
         assert_eq!(
-            strip_blanket_implementations(with_blanket),
-            "# Struct Foo\n\n## Auto Trait Implementations\n\n### `impl Send for Foo`\n\n## Custom Tail\n\nTail text.\n"
+            format_section_metadata(
+                &filter,
+                &[Section::Declaration, Section::Implementations],
+                &[Section::Doc, Section::BlanketImplementations],
+            ),
+            "sections: declaration, implementations\nomitted sections: doc, blanket-implementations\ndetail: signatures-only\n"
         );
-
-        let at_eof = "# Struct Foo\n\n## Blanket Implementations\n\n### `impl<T> Any for T`\n";
-        assert_eq!(strip_blanket_implementations(at_eof), "# Struct Foo\n");
+        assert_eq!(
+            format_section_metadata(&SectionFilter::default(), &[], &[Section::Declaration]),
+            "sections: (none matched)\nomitted sections: declaration\n"
+        );
+        assert_eq!(
+            format_section_metadata(&SectionFilter::default(), &[Section::Declaration], &[]),
+            "sections: declaration\n"
+        );
     }
 }

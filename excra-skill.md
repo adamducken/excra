@@ -19,8 +19,35 @@ identifiers, disjoint-namespace items (such as a trait and derive macro with the
 same name), public re-exports inside the requested crate, and named external
 facade re-exports are supported. Variant queries return the containing enum's
 page. Mixed concrete-and-glob brace imports resolve their concrete items and
-note skipped glob arms on stderr. Pass `--no-blanket` to omit
-`## Blanket Implementations` from stdout and save context tokens.
+note skipped glob arms on stderr.
+
+## Filter sections to save tokens
+
+Filter stdout along official `rustdoc` HTML section boundaries while keeping full
+Markdown cached on disk:
+
+```bash
+excra 'use tokio::sync::Mutex;' --section declaration,implementations
+excra 'use clap::Arg;' --section declaration,implementations --signatures-only
+excra 'use rayon::iter::ParallelIterator;' --section declaration,required
+excra 'use bytes::BytesMut;' --exclude deref-methods,blanket-implementations
+excra 'use serde_json;' --section items
+excra 'use tokio::sync::Mutex;' --no-blanket
+```
+
+- `--section SECTIONS`: include only the listed official rustdoc sections (always keeps the 1-line item heading). Comma/space-separated, repeatable.
+- `--exclude SECTIONS`: omit the listed sections from stdout (composable with `--section`). Comma/space-separated, repeatable.
+- `--signatures-only`: omit all docblocks (prose descriptions and examples), keeping item declarations, field/variant/method/impl signatures, and module item tables.
+- `--no-blanket`: shorthand for `--exclude blanket-implementations`.
+
+Official rustdoc section names (and composite groups):
+- **Core:** `declaration`, `doc`
+- **Type structure:** `fields`, `variants`, `aliased-type`
+- **Implementations:** `implementations`, `deref-methods`, `trait-implementations`, `auto-trait-implementations`, `blanket-implementations`
+- **Traits:** `required` (`required-associated-consts`, `required-associated-types`, `required-methods`), `provided` (`provided-associated-consts`, `provided-associated-types`, `provided-methods`), `dyn-compatibility`, `foreign-impls`, `implementors`, `auto-implementors`
+- **Modules / crates:** `items` (`reexports`, `modules`, `macros`, `structs`, `enums`, `unions`, `traits`, `trait-aliases`, `functions`, `types`, `constants`, `statics`, `derives`, `attributes`, `foreign-types`, `extern-crates`, `primitives`, `keywords`, `attribute-docs`)
+
+Filtered reports include `sections:` and `omitted sections:` header lines so you can see at a glance what other sections exist on a page before fetching more.
 
 ## Match Cargo selection
 
