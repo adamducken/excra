@@ -583,37 +583,46 @@ fn configured_build_directory_is_shared_for_docs_while_probes_stay_isolated() {
             .any(|entry| entry.file_name().to_string_lossy().starts_with("build-")),
         "shared-target must not create target/excra/build-*"
     );
+    // Cargo 1.100 moved debug/.fingerprint/<package>-<hash> to
+    // debug/build/<package>/<hash>/fingerprint.
+    let has_fingerprint = |build: &Path, package: &str| {
+        let debug = build.join("debug");
+        let legacy = debug.join(".fingerprint");
+        let prefix = format!("{package}-");
+        if legacy.is_dir()
+            && fs::read_dir(legacy).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+        {
+            return true;
+        }
+        let units = debug.join("build").join(package);
+        units.is_dir()
+            && fs::read_dir(units)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().join("fingerprint").is_dir())
+    };
     assert!(
-        !doc_target.join("debug/.fingerprint").exists() && !doc_target.join("debug/deps").exists(),
+        ![".fingerprint", "deps", "build"]
+            .iter()
+            .any(|dir| doc_target.join("debug").join(dir).exists()),
         "isolated doc target must not store compiled debug intermediates"
     );
-    let shared_fingerprints = shared_build.join("debug/.fingerprint");
-    let shared_names = fs::read_dir(&shared_fingerprints)
-        .unwrap_or_else(|error| panic!("{}: {error}", shared_fingerprints.display()))
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .collect::<Vec<_>>();
     assert!(
-        shared_names.iter().any(|name| name.starts_with("api-")),
-        "{} has no api- fingerprint: {shared_names:?}",
-        shared_fingerprints.display()
+        has_fingerprint(&shared_build, "api"),
+        "missing api fingerprint in {shared_build:?}"
     );
     assert!(
-        !shared_names
-            .iter()
-            .any(|name| name.starts_with("excra-platform-")),
-        "shared build directory must not receive excra-platform probes: {shared_names:?}"
+        !has_fingerprint(&shared_build, "excra-platform"),
+        "shared build directory must not receive excra-platform probes"
     );
-    let probe_fingerprints = probe_build.join("debug/.fingerprint");
-    let mut probe_entries = fs::read_dir(&probe_fingerprints)
-        .unwrap_or_else(|error| panic!("{}: {error}", probe_fingerprints.display()));
     assert!(
-        probe_entries.any(|entry| entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("excra-platform-")),
-        "{} has no excra-platform- fingerprint",
-        probe_fingerprints.display()
+        has_fingerprint(&probe_build, "excra-platform"),
+        "missing probe fingerprint in {probe_build:?}"
     );
 }
 
@@ -5027,11 +5036,7 @@ fn mixed_proc_macro_packages_select_binary_or_library_dependencies() {
             .output()
             .unwrap(),
     );
-    let target = if Path::new(libdir.trim()).is_dir() && host != android {
-        android
-    } else {
-        host
-    };
+    let android_available = Path::new(libdir.trim()).is_dir() && host != android;
     member(
         root,
         "app",
@@ -5066,7 +5071,16 @@ edition = "2024"
 [features]
 forwarded = []
 "#,
-        "pub const FORWARDED: bool = cfg!(feature = \"forwarded\");",
+        // RUSTFLAGS apply to rustc, not rustdoc. Compile the context marker
+        // in a dependency and re-export it from the documented crate.
+        r#"
+#![allow(unexpected_cfgs)]
+pub const FORWARDED: bool = cfg!(feature = "forwarded");
+#[cfg(any(target_os = "android", binary_context))]
+pub struct Target;
+#[cfg(not(any(target_os = "android", binary_context)))]
+pub struct Host;
+"#,
     );
     let api = root.join("api/Cargo.toml");
     fs::write(
@@ -5084,35 +5098,55 @@ forwarded = []
         root.join("api/src/lib.rs"),
         r#"
 #![allow(unexpected_cfgs)]
-#[cfg(any(target_os = "android", binary_context))]
-pub struct Target;
-#[cfg(not(any(target_os = "android", binary_context)))]
-pub struct Host;
+#[doc(inline)] pub use inner::*;
 #[cfg(forwarded)] pub struct Forwarded;
 #[cfg(not(forwarded))] pub struct Disabled;
 "#,
     )
     .unwrap();
-    let cargo_flags = [
-        "--offline",
-        "--package",
-        "app",
-        "--target",
-        target,
-        "--features",
-        "inner/forwarded",
-    ];
-    for consumer in [["--bin", "app"].as_slice(), ["--lib"].as_slice()] {
-        success(
-            Command::new("cargo")
-                .arg("check")
-                .args(cargo_flags)
-                .args(consumer)
-                .current_dir(root)
-                .env("RUSTFLAGS", "--cfg binary_context")
-                .output()
-                .unwrap(),
-        );
+    for target in std::iter::once(host).chain(android_available.then_some(android)) {
+        let cargo_flags = [
+            "--offline",
+            "--package",
+            "app",
+            "--target",
+            target,
+            "--features",
+            "inner/forwarded",
+        ];
+        for consumer in [["--bin", "app"].as_slice(), ["--lib"].as_slice()] {
+            success(
+                Command::new("cargo")
+                    .arg("check")
+                    .args(cargo_flags)
+                    .args(consumer)
+                    .current_dir(root)
+                    .env("RUSTFLAGS", "--cfg binary_context")
+                    .output()
+                    .unwrap(),
+            );
+        }
+        let lookup = |item: &str, flags: &[&str]| {
+            query_command(
+                root,
+                item,
+                &["--target", target, "--features", "inner/forwarded"],
+            )
+            .args(flags)
+            .env("RUSTFLAGS", "--cfg binary_context")
+            .output()
+            .unwrap()
+        };
+        assert!(failure(lookup("alias::Target", &[])).contains("--consumer"));
+        for (consumer, present, absent) in [("bin", "Target", "Host"), ("lib", "Host", "Target")] {
+            let flags = ["--consumer", consumer];
+            let report = success(lookup(&format!("alias::{present}"), &flags));
+            assert!(
+                report.contains(&format!("pub struct {present}")),
+                "{report}"
+            );
+            assert!(failure(lookup(&format!("alias::{absent}"), &flags)).contains(absent));
+        }
     }
     for (features, expected) in [
         ("inner?/forwarded", "Disabled"),
@@ -5122,27 +5156,6 @@ pub struct Host;
         let flags = ["--consumer", "bin", "--features", features];
         let report = success(query(root, &format!("alias::{expected}"), &flags));
         assert!(report.contains(&format!("pub struct {expected}")));
-    }
-    let lookup = |item: &str, flags: &[&str]| {
-        query_command(
-            root,
-            item,
-            &["--target", target, "--features", "inner/forwarded"],
-        )
-        .args(flags)
-        .env("RUSTFLAGS", "--cfg binary_context")
-        .output()
-        .unwrap()
-    };
-    assert!(failure(lookup("alias::Target", &[])).contains("--consumer"));
-    for (consumer, present, absent) in [("bin", "Target", "Host"), ("lib", "Host", "Target")] {
-        let flags = ["--consumer", consumer];
-        let report = success(lookup(&format!("alias::{present}"), &flags));
-        assert!(
-            report.contains(&format!("pub struct {present}")),
-            "{report}"
-        );
-        assert!(failure(lookup(&format!("alias::{absent}"), &flags)).contains(absent));
     }
 }
 
