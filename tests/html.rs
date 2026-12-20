@@ -1828,7 +1828,9 @@ fn closed_stdout_does_not_panic() {
     let query = query_command(dir.path(), "use alias::Record;", &[]);
     let mut help = Command::new(env!("CARGO_BIN_EXE_excra"));
     help.arg("--help");
-    for mut command in [help, query] {
+    let mut skill = Command::new(env!("CARGO_BIN_EXE_excra"));
+    skill.arg("--skill");
+    for mut command in [help, skill, query] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let output = command.stdout(Stdio::from(writer)).output().unwrap();
@@ -1838,12 +1840,26 @@ fn closed_stdout_does_not_panic() {
 }
 
 #[test]
+fn skill_prints_markdown_outside_a_project() {
+    let dir = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_excra"))
+        .arg("--skill")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(output.stderr.is_empty());
+    assert_eq!(success(output), include_str!("../excra-skill.md"));
+}
+
+#[test]
 fn help_and_relative_member_roots_work() {
     let output = Command::new(env!("CARGO_BIN_EXE_excra"))
         .arg("--help")
         .output()
         .unwrap();
-    assert!(success(output).contains("usage: excra"));
+    let help = success(output);
+    assert!(help.contains("usage: excra"));
+    assert!(help.contains("--skill"));
     let dir = project();
     let output = Command::new(env!("CARGO_BIN_EXE_excra"))
         .args(["use alias::Record;", "--root", "app"])

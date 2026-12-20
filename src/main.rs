@@ -32,6 +32,13 @@ fn run() -> Result<(), String> {
     let args = match cli::parse_command()? {
         ParsedCommand::Run(args) => args,
         ParsedCommand::Help => return write_output(&[cli::usage()]),
+        ParsedCommand::Skill => {
+            return stdout_result(
+                io::stdout()
+                    .lock()
+                    .write_all(include_bytes!("../excra-skill.md")),
+            );
+        }
     };
     let parsed = imports::parse_use_input(&args.use_line)?;
     let imports = parsed.imports;
@@ -498,6 +505,10 @@ fn write_output(reports: &[String]) -> Result<(), String> {
         stdout.write_all(b"\n")?;
         stdout.flush()
     })();
+    stdout_result(write)
+}
+
+fn stdout_result(write: io::Result<()>) -> Result<(), String> {
     match write {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),

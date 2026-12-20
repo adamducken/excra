@@ -62,6 +62,7 @@ pub(crate) enum Consumer {
 pub(crate) enum ParsedCommand {
     Run(Args),
     Help,
+    Skill,
 }
 
 pub(crate) fn parse_command() -> Result<ParsedCommand, String> {
@@ -128,6 +129,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
             Some("--include-build") => include_build = true,
             Some("--all-markdown") => all_markdown = true,
             Some("--no-blanket") => no_blanket = true,
+            Some("--skill") => return Ok(ParsedCommand::Skill),
             Some("-h" | "--help") => return Ok(ParsedCommand::Help),
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown argument: {option}\n{}", usage()));
@@ -176,7 +178,7 @@ fn starts_with_dash(value: &OsStr) -> bool {
 }
 
 pub(crate) fn usage() -> String {
-    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--no-blanket]\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)\n  --all-markdown   convert every HTML API page of the requested crate to Markdown\n  --no-blanket     omit `## Blanket Implementations` sections from stdout".to_string()
+    "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--no-blanket]\n  --skill          print agent instructions as Markdown\n  --consumer       select the library or binary of a package containing both a proc-macro and a binary\n  --include-dev    include direct dev-dependencies (excluded by default)\n  --include-build  include direct build-dependencies (excluded by default)\n  --all-markdown   convert every HTML API page of the requested crate to Markdown\n  --no-blanket     omit `## Blanket Implementations` sections from stdout".to_string()
 }
 
 #[cfg(test)]
@@ -188,7 +190,7 @@ mod tests {
     fn args(values: &[&str]) -> Result<Args, String> {
         match parse_command_from(values.iter().map(OsString::from))? {
             ParsedCommand::Run(args) => Ok(args),
-            ParsedCommand::Help => Err("expected run command".to_string()),
+            ParsedCommand::Help | ParsedCommand::Skill => Err("expected run command".to_string()),
         }
     }
 
