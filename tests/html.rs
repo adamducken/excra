@@ -7872,3 +7872,81 @@ fn missing_cached_item_and_module_pages_trigger_repair_while_absent_items_do_not
     );
     assert!(git_deep_html.is_file());
 }
+#[test]
+fn signatures_only_omits_module_item_table_prose_summaries_while_preserving_full_markdown() {
+    // --signatures-only must suppress item-table <dd> prose summaries on
+    // root and nested modules (including warm queries) without truncating cached .md.
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+//! Crate overview prose.
+/// Function prose
+pub fn work() {}
+/// Tuple docs
+pub struct Tuple(pub u8);
+pub mod nested {
+    //! Nested overview prose.
+    /// Nested function prose
+    pub fn inner_fn() {}
+    /// Nested struct prose
+    pub struct Inner;
+}
+/// Reexport prose
+pub use nested::Inner as Reexported;
+"#,
+    )
+    .unwrap();
+
+    // Cold signatures-only query on crate root.
+    let root_sig = success(query(root, "use alias;", &["--signatures-only"]));
+    assert!(root_sig.contains("detail: signatures-only\n"), "{root_sig}");
+    assert!(root_sig.contains("work"), "{root_sig}");
+    assert!(root_sig.contains("Tuple"), "{root_sig}");
+    assert!(root_sig.contains("nested"), "{root_sig}");
+    assert!(root_sig.contains("Reexported"), "{root_sig}");
+    for prose in [
+        "Crate overview prose.",
+        "Function prose",
+        "Tuple docs",
+        "Nested overview prose.",
+        "Reexport prose",
+    ] {
+        assert!(!root_sig.contains(prose), "leaked '{prose}':\n{root_sig}");
+    }
+
+    // Full cached Markdown on disk still retains the prose summaries.
+    let root_md = fs::read_to_string(paths(&root_sig, "markdown: ").remove(0)).unwrap();
+    assert!(root_md.contains("Function prose"), "{root_md}");
+    assert!(root_md.contains("Tuple docs"), "{root_md}");
+
+    // Warm full query then warm signatures-only query on nested module.
+    let nested_full = success(query(root, "use alias::nested;", &[]));
+    assert!(
+        nested_full.contains("Nested function prose"),
+        "{nested_full}"
+    );
+    assert!(nested_full.contains("Nested struct prose"), "{nested_full}");
+
+    let nested_sig = success(query(root, "use alias::nested;", &["--signatures-only"]));
+    assert!(
+        nested_sig.contains("detail: signatures-only\n"),
+        "{nested_sig}"
+    );
+    assert!(nested_sig.contains("inner_fn"), "{nested_sig}");
+    assert!(nested_sig.contains("Inner"), "{nested_sig}");
+    for prose in [
+        "Nested overview prose.",
+        "Nested function prose",
+        "Nested struct prose",
+    ] {
+        assert!(
+            !nested_sig.contains(prose),
+            "leaked '{prose}':\n{nested_sig}"
+        );
+    }
+    let nested_md = fs::read_to_string(paths(&nested_sig, "markdown: ").remove(0)).unwrap();
+    assert!(nested_md.contains("Nested function prose"), "{nested_md}");
+    assert!(nested_md.contains("Nested struct prose"), "{nested_md}");
+}

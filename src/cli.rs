@@ -219,7 +219,7 @@ pub(crate) fn usage() -> String {
          \x20 --all-markdown     convert every HTML API page of the requested crate to Markdown\n\
          \x20 --section          include only the listed official rustdoc sections (comma/space-separated, repeatable)\n\
          \x20 --exclude          omit the listed official rustdoc sections from stdout (comma/space-separated, repeatable)\n\
-         \x20 --signatures-only  omit docblocks (prose descriptions and examples), keeping declarations and signatures\n\
+         \x20 --signatures-only  omit docblocks and module item summaries, keeping declarations, signatures, and item links\n\
          \x20 --no-blanket       shorthand for --exclude blanket-implementations\n\
          \n\
          official rustdoc sections:\n{}",

@@ -400,6 +400,7 @@ struct SectionFilterState {
     current_section: Option<ActiveSection>,
     big_toggle_depth: Option<usize>,
     big_toggle_included: bool,
+    item_table_depth: Option<usize>,
     included_sections: Vec<Section>,
     omitted_sections: Vec<Section>,
 }
@@ -413,6 +414,7 @@ impl SectionFilterState {
             current_section: None,
             big_toggle_depth: None,
             big_toggle_included: true,
+            item_table_depth: None,
             included_sections: Vec::new(),
             omitted_sections: Vec::new(),
         }
@@ -455,6 +457,7 @@ impl SectionFilterState {
         if ctx.depth == content_depth + 1 {
             self.big_toggle_depth = None;
             self.big_toggle_included = true;
+            self.item_table_depth = None;
 
             if ctx.tag_name == "script" {
                 return VisitResult::Skip;
@@ -531,6 +534,9 @@ impl SectionFilterState {
             if !included {
                 return VisitResult::Skip;
             }
+            if ctx.tag_name == "dl" && has_class("item-table") {
+                self.item_table_depth = Some(ctx.depth);
+            }
             if self.filter.signatures_only && ctx.tag_name == "div" && has_class("docblock") {
                 return VisitResult::Skip;
             }
@@ -560,7 +566,13 @@ impl SectionFilterState {
             }
         }
 
-        if self.filter.signatures_only && ctx.tag_name == "div" && has_class("docblock") {
+        if self.filter.signatures_only
+            && ((ctx.tag_name == "div" && has_class("docblock"))
+                || (ctx.tag_name == "dd"
+                    && self
+                        .item_table_depth
+                        .is_some_and(|depth| ctx.depth == depth + 1)))
+        {
             return VisitResult::Skip;
         }
         VisitResult::Continue
@@ -572,7 +584,11 @@ impl SectionFilterState {
             self.current_section = None;
             self.big_toggle_depth = None;
             self.big_toggle_included = true;
+            self.item_table_depth = None;
             return None;
+        }
+        if self.item_table_depth == Some(ctx.depth) {
+            self.item_table_depth = None;
         }
         if self.big_toggle_depth == Some(ctx.depth) {
             let included = self.big_toggle_included;
@@ -1027,21 +1043,51 @@ pub struct Widget { pub count: usize }</code></pre>
         assert!(!res.content.contains("## Required Methods"));
         assert!(!res.content.contains("impl Sealed for Local"));
 
-        // 8. Module with deduplicated IDs (`functions-1`, `reexports-1`) and unknown big-toggle fallback.
+        // 8. Module with deduplicated IDs (`functions-1`, `reexports-1`), item-table summaries, and unknown big-toggle fallback.
         let mod_html = r#"<html><body><main><section id="main-content">
             <div class="main-heading"><h1>Module <span>io</span></h1></div>
-            <h2 id="reexports" class="section-header">Re-exports</h2><dl class="item-table reexports"><dt>a</dt></dl>
+            <details class="toggle top-doc" open><div class="docblock"><p>Module overview prose.</p></div></details>
+            <h2 id="reexports" class="section-header">Re-exports</h2><dl class="item-table reexports"><dt id="reexport.a"><code>pub use inner::a;</code></dt><dd>Reexport summary prose.</dd></dl>
             <h2 id="reexports-1" class="section-header">Re-exports</h2><dl class="item-table reexports"><dt>b</dt></dl>
-            <h2 id="functions-1" class="section-header">Functions</h2><dl class="item-table"><dt>copy</dt></dl>
+            <h2 id="functions-1" class="section-header">Functions</h2><dl class="item-table"><dt><a href="fn.copy.html">copy</a></dt><dd>Function summary prose.</dd></dl>
             <details class="toggle big-toggle" open><summary><h2 id="future-big-toggle" class="section-header">Future Big</h2></summary><div class="impl-items"><p>Big body.</p></div></details>
         </section></main></body></html>"#;
         let mut mod_fn = SectionFilter::default();
         mod_fn.add_include(&[Section::Functions]);
         let res = markdown_sections_from_html(Path::new("index.html"), mod_html, &mod_fn).unwrap();
         assert!(res.content.contains("copy"));
+        assert!(res.content.contains("Function summary prose."));
         assert!(!res.content.contains("Big body."));
         assert_eq!(res.included_sections, vec![Section::Functions]);
-        assert_eq!(res.omitted_sections, vec![Section::Reexports]);
+        assert_eq!(res.omitted_sections, vec![Section::Doc, Section::Reexports]);
+
+        let mod_sig_only = SectionFilter {
+            signatures_only: true,
+            ..Default::default()
+        };
+        let res =
+            markdown_sections_from_html(Path::new("index.html"), mod_html, &mod_sig_only).unwrap();
+        assert!(res.content.contains("pub use inner::a;"), "{}", res.content);
+        assert!(
+            res.content.contains("[copy](fn.copy.html)"),
+            "{}",
+            res.content
+        );
+        assert!(
+            !res.content.contains("Module overview prose."),
+            "{}",
+            res.content
+        );
+        assert!(
+            !res.content.contains("Reexport summary prose."),
+            "{}",
+            res.content
+        );
+        assert!(
+            !res.content.contains("Function summary prose."),
+            "{}",
+            res.content
+        );
 
         // 9. Missing `<section id="main-content">` reports an explicit error.
         let err = markdown_sections_from_html(
