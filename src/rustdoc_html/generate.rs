@@ -7,13 +7,265 @@ use crate::cli::FeatureSelection;
 use crate::resolver::{MetadataIndex, library_target, package_spec};
 use crate::sections::SectionFilter;
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, Target};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+type DocFingerprintRecord = (String, u64, usize);
+
+struct DocInvocation {
+    cwd: PathBuf,
+    generated_manifest: PathBuf,
+    generation: PathBuf,
+    shared_build: PathBuf,
+    shared_build_active: bool,
+    target: Option<String>,
+    effective_target_name: String,
+    crate_dir_name: String,
+    package_spec: String,
+    package_id_repr: String,
+    package_name: String,
+    package_version: String,
+    compiler: crate::compiler::Context,
+    rustdoc: OsString,
+    all_immutable: bool,
+    doc_ready_stamp: PathBuf,
+}
+
+impl DocInvocation {
+    fn shared_state_paths(&self) -> (PathBuf, PathBuf) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.package_spec.hash(&mut hasher);
+        self.target.hash(&mut hasher);
+        self.effective_target_name.hash(&mut hasher);
+        let key = format!("{:016x}", hasher.finish());
+        let dir = self.shared_build.join(".excra-doc-state");
+        (
+            dir.join(format!("{key}.lock")),
+            dir.join(format!("{key}.owner")),
+        )
+    }
+
+    fn doc_fingerprint_path(&self) -> PathBuf {
+        self.generation.join(".doc-fingerprint")
+    }
+
+    fn doc_fingerprint_snapshot(&self) -> (u64, usize) {
+        let mut entries = Vec::new();
+        let mut profile_dirs = vec![self.shared_build.join("debug")];
+        let targeted_dir = self
+            .shared_build
+            .join(&self.effective_target_name)
+            .join("debug");
+        if targeted_dir != profile_dirs[0] {
+            profile_dirs.push(targeted_dir);
+        }
+        let legacy_prefix = format!("{}-", self.package_name);
+        for profile_dir in profile_dirs {
+            // Cargo < 1.100: debug/.fingerprint/<pkg>-<hash>/doc-*
+            let legacy = profile_dir.join(".fingerprint");
+            if let Ok(read_dir) = fs::read_dir(&legacy) {
+                for entry in read_dir.filter_map(Result::ok) {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(&legacy_prefix))
+                    {
+                        collect_doc_fingerprint_dir(
+                            &entry.path(),
+                            &self.shared_build,
+                            &mut entries,
+                        );
+                    }
+                }
+            }
+            // Cargo 1.100+: debug/build/<pkg>/<hash>/fingerprint/doc-*
+            let units = profile_dir.join("build").join(&self.package_name);
+            if let Ok(read_dir) = fs::read_dir(&units) {
+                for entry in read_dir.filter_map(Result::ok) {
+                    let fp_dir = entry.path().join("fingerprint");
+                    if fp_dir.is_dir() {
+                        collect_doc_fingerprint_dir(&fp_dir, &self.shared_build, &mut entries);
+                    }
+                }
+            }
+        }
+        entries.sort();
+        let count = entries.len();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        entries.hash(&mut hasher);
+        (hasher.finish(), count)
+    }
+
+    fn remove_cached_crate_docs(&self, saved_relative_docs: Option<&str>) {
+        let mut candidates = Vec::new();
+        if let Some(relative) = saved_relative_docs {
+            let dir = self.generation.join(relative);
+            if dir.starts_with(&self.generation) {
+                candidates.push(dir.join(&self.crate_dir_name));
+            }
+        }
+        candidates.push(self.generation.join("build/doc").join(&self.crate_dir_name));
+        candidates.push(
+            self.generation
+                .join("build")
+                .join(&self.effective_target_name)
+                .join("doc")
+                .join(&self.crate_dir_name),
+        );
+        for crate_dir in candidates {
+            let _ = fs::remove_dir_all(crate_dir);
+        }
+    }
+
+    fn run(&self, force_regenerate: bool) -> Result<(PathBuf, bool), String> {
+        // Serialize shared-build doc ownership checks across generations that
+        // share CARGO_BUILD_BUILD_DIR. Lock ordering is always:
+        // generation/.lock -> shared_build/.excra-doc-state/<key>.lock -> Cargo lock.
+        let (lock_path, owner_path) = self.shared_state_paths();
+        let _owner_lock = if self.shared_build_active
+            && let Some(parent) = lock_path.parent()
+            && fs::create_dir_all(parent).is_ok()
+            && let Ok(file) = fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            && file.lock().is_ok()
+        {
+            Some(file)
+        } else {
+            None
+        };
+        let generation_id = self.generation.to_string_lossy();
+        let saved_record = fs::read_to_string(self.doc_fingerprint_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<DocFingerprintRecord>(&raw).ok());
+        let must_regenerate = if self.shared_build_active {
+            let owner_matches =
+                fs::read_to_string(&owner_path).ok().as_deref() == Some(generation_id.as_ref());
+            let current_snapshot = self.doc_fingerprint_snapshot();
+            let snapshot_matches = saved_record
+                .as_ref()
+                .is_some_and(|(_, hash, count)| *count > 0 && (*hash, *count) == current_snapshot);
+            force_regenerate || !owner_matches || !snapshot_matches
+        } else {
+            force_regenerate
+        };
+        if must_regenerate {
+            let _ = fs::remove_file(self.doc_fingerprint_path());
+            self.remove_cached_crate_docs(
+                saved_record
+                    .as_ref()
+                    .map(|(relative, _, _)| relative.as_str()),
+            );
+        }
+
+        let mut command = Command::new("cargo");
+        command.current_dir(&self.cwd);
+        command
+            .args([
+                "doc",
+                "--offline",
+                "--locked",
+                "--no-deps",
+                "--lib",
+                "--message-format=json",
+                "--manifest-path",
+            ])
+            .arg(&self.generated_manifest);
+        command.args(["--package", &self.package_spec]);
+        cargo_graph::isolate_artifacts_split(
+            &mut command,
+            &self.generation.join("build"),
+            &self.shared_build,
+        );
+        if let Some(target) = &self.target {
+            command.args(["--target", target]);
+        }
+        self.compiler.apply(&mut command);
+        crate::compiler::validate_documentation_html(&mut command, &self.rustdoc)?;
+        let output = command
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|error| format!("cannot run cargo doc: {error}"))?;
+        let docs = documentation_dir(
+            &String::from_utf8_lossy(&output.stdout),
+            &self.package_id_repr,
+        );
+        if !output.status.success() {
+            return Err(format!(
+                "cargo doc failed for {} {}",
+                self.package_name, self.package_version
+            ));
+        }
+        let (docs, fresh) = docs?;
+        if let Ok(relative) = docs.strip_prefix(&self.generation)
+            && let Some(relative) = relative.to_str()
+        {
+            if self.shared_build_active {
+                let (fingerprint_hash, fingerprint_count) = self.doc_fingerprint_snapshot();
+                let record: DocFingerprintRecord =
+                    (relative.to_string(), fingerprint_hash, fingerprint_count);
+                if let Ok(bytes) = serde_json::to_vec(&record) {
+                    let _ =
+                        atomic_write(&self.doc_fingerprint_path(), |file| file.write_all(&bytes));
+                }
+                if let Some(parent) = owner_path.parent()
+                    && fs::create_dir_all(parent).is_ok()
+                {
+                    let _ =
+                        atomic_write(&owner_path, |file| file.write_all(generation_id.as_bytes()));
+                }
+            }
+            if self.all_immutable {
+                let _ = atomic_write(&self.doc_ready_stamp, |file| {
+                    file.write_all(relative.as_bytes())
+                });
+            }
+        }
+        Ok((docs, fresh && !must_regenerate))
+    }
+}
+
+type DocFingerprintEntry = (PathBuf, Option<(u64, u64)>, Option<(u64, u32)>);
+
+fn collect_doc_fingerprint_dir(dir: &Path, base: &Path, out: &mut Vec<DocFingerprintEntry>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut has_doc_file = false;
+    for entry in read_dir.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("doc-") {
+            has_doc_file = true;
+            files.push(entry.path());
+        } else if name_str == "invoked.timestamp" {
+            files.push(entry.path());
+        }
+    }
+    if !has_doc_file {
+        return;
+    }
+    for path in files {
+        let relative = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+        let fp = cargo_graph::file_fingerprint(&path);
+        let mtime = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|dur| (dur.as_secs(), dur.subsec_nanos()));
+        out.push((relative, fp, mtime));
+    }
+}
 
 pub(crate) struct Documentation {
     pub(crate) directory: PathBuf,
@@ -101,7 +353,7 @@ pub(crate) fn generate(
         .map_err(|error| format!("cannot read {}: {error}", lockfile.display()))?;
     let mut identity = std::collections::hash_map::DefaultHasher::new();
     // Invalidate compiled artifacts and Markdown from older generation logic.
-    (env!("CARGO_PKG_VERSION"), "docs-v11").hash(&mut identity);
+    (env!("CARGO_PKG_VERSION"), "docs-v12").hash(&mut identity);
     rustc_version.hash(&mut identity);
     let rustdoc = &session.rustdoc.executable;
     rustdoc.hash(&mut identity);
@@ -180,9 +432,10 @@ pub(crate) fn generate(
     // self-wrapper routing env vars or edited `@response` file contents.
     let shared_build: PathBuf = if compiler.workspace_enabled() || !response_files.is_empty() {
         let mut build_identity = std::collections::hash_map::DefaultHasher::new();
-        (env!("CARGO_PKG_VERSION"), "build-v2").hash(&mut build_identity);
+        (env!("CARGO_PKG_VERSION"), "build-v3").hash(&mut build_identity);
         rustc_version.hash(&mut build_identity);
         compiler.hash(&mut build_identity);
+        cargo_graph::hash_rustc_executables(manifest, configuration, &mut build_identity);
         response_hash.hash(&mut build_identity);
         for name in [
             "RUSTC",
@@ -323,10 +576,31 @@ pub(crate) fn generate(
     let crate_dir_name = target_lib.name.replace('-', "_");
     let all_immutable = !configuration.has_source_replacement()
         && units.iter().all(|unit| {
-            index
-                .package(&unit.package)
-                .is_some_and(|pkg| pkg.source.is_some())
+            index.package(&unit.package).is_some_and(|pkg| {
+                pkg.source.is_some() && !pkg.targets.iter().any(|target| target.is_custom_build())
+            })
         });
+    let invocation = DocInvocation {
+        cwd: manifest
+            .parent()
+            .expect("manifest has a parent")
+            .to_path_buf(),
+        generated_manifest: generated_manifest.clone().into_std_path_buf(),
+        generation: generation.clone().into_std_path_buf(),
+        shared_build,
+        shared_build_active: metadata.build_directory.is_some(),
+        target: target.map(str::to_string),
+        effective_target_name: effective_target.name.clone(),
+        crate_dir_name: crate_dir_name.clone(),
+        package_spec: package_spec(package),
+        package_id_repr: package.id.repr.clone(),
+        package_name: package.name.to_string(),
+        package_version: package.version.to_string(),
+        compiler,
+        rustdoc: rustdoc.clone(),
+        all_immutable,
+        doc_ready_stamp: doc_ready_stamp.clone().into_std_path_buf(),
+    };
     let cached_docs = if already_verified && all_immutable {
         fs::read_to_string(&doc_ready_stamp)
             .ok()
@@ -342,7 +616,7 @@ pub(crate) fn generate(
         (docs, true)
     } else {
         static CARGO_PRE_191_WARNED: AtomicBool = AtomicBool::new(false);
-        if !compiler.workspace_enabled()
+        if !invocation.compiler.workspace_enabled()
             && response_files.is_empty()
             && metadata.build_directory.is_none()
             && !CARGO_PRE_191_WARNED.swap(true, Ordering::Relaxed)
@@ -351,51 +625,7 @@ pub(crate) fn generate(
                 "excra: note: Cargo < 1.91 does not support shared build directories (CARGO_BUILD_BUILD_DIR); intermediates stay isolated under target/excra"
             );
         }
-        let mut command = Command::new("cargo");
-        command.current_dir(manifest.parent().expect("manifest has a parent"));
-        command
-            .args([
-                "doc",
-                "--offline",
-                "--locked",
-                "--no-deps",
-                "--lib",
-                "--message-format=json",
-                "--manifest-path",
-            ])
-            .arg(&generated_manifest);
-        command.args(["--package", &package_spec(package)]);
-        cargo_graph::isolate_artifacts_split(
-            &mut command,
-            generation.join("build").as_std_path(),
-            &shared_build,
-        );
-        if let Some(target) = target {
-            command.args(["--target", target]);
-        }
-        compiler.apply(&mut command);
-        crate::compiler::validate_documentation_html(&mut command, rustdoc)?;
-        let output = command
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|error| format!("cannot run cargo doc: {error}"))?;
-        let docs = documentation_dir(&String::from_utf8_lossy(&output.stdout), &package.id.repr);
-        if !output.status.success() {
-            return Err(format!(
-                "cargo doc failed for {} {}",
-                package.name, package.version
-            ));
-        }
-        let (docs, fresh) = docs?;
-        if all_immutable
-            && let Ok(relative) = docs.strip_prefix(generation.as_std_path())
-            && let Some(relative) = relative.to_str()
-        {
-            let _ = atomic_write(doc_ready_stamp.as_std_path(), |file| {
-                file.write_all(relative.as_bytes())
-            });
-        }
-        (docs, fresh)
+        invocation.run(false)?
     };
     let mut external_crates = Vec::new();
     for unit in &units {
@@ -481,14 +711,25 @@ fn hash_closure_lockfile(
     identity: &mut impl Hasher,
 ) {
     let mut closure_names = HashSet::with_capacity(units.len());
+    let mut owning_workspaces = BTreeSet::new();
     for unit in units {
         if let Some(package) = index.package(&unit.package) {
             closure_names.insert((package.name.as_str(), package.version.to_string()));
             if package.source.is_none() {
                 package.manifest_path.hash(identity);
                 cargo_graph::hash_file(package.manifest_path.as_std_path(), identity);
+                if let Some(workspace_manifest) =
+                    cargo_graph::owning_workspace_manifest(package.manifest_path.as_std_path())
+                {
+                    owning_workspaces.insert(workspace_manifest);
+                }
             }
         }
+    }
+    owning_workspaces.len().hash(identity);
+    for workspace_manifest in owning_workspaces {
+        workspace_manifest.hash(identity);
+        cargo_graph::hash_file(&workspace_manifest, identity);
     }
     if let Ok(text) = std::str::from_utf8(lock)
         && let Ok(table) = text.parse::<toml::Table>()
@@ -635,7 +876,46 @@ fn dev_profile_section(
     };
     let mut filtered = dev_profile.clone();
     if let Some(toml::Value::Table(packages)) = filtered.get_mut("package") {
-        packages.retain(|spec, _| profile_package_spec_matches(spec, units, index));
+        if let Some(wildcard) = packages.remove("*").and_then(|value| match value {
+            toml::Value::Table(table) => Some(table),
+            _ => None,
+        }) {
+            // Cargo's wildcard applies only to non-workspace members. Because the
+            // synthetic workspace makes every package an external dependency,
+            // expand overrides per package in the closure so original members
+            // keep base dev profile settings while nonmembers merge wildcard +
+            // any specific overrides.
+            let mut seen = HashSet::with_capacity(units.len());
+            let mut expanded = toml::Table::new();
+            for unit in units {
+                if !seen.insert(&unit.package) {
+                    continue;
+                }
+                let Some(package) = index.package(&unit.package) else {
+                    continue;
+                };
+                let mut merged = if index.workspace_members.contains(&package.id) {
+                    toml::Table::new()
+                } else {
+                    wildcard.clone()
+                };
+                for (spec, override_value) in packages.iter() {
+                    if profile_package_spec_matches_package(spec, package)
+                        && let Some(override_table) = override_value.as_table()
+                    {
+                        for (key, value) in override_table {
+                            merged.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                if !merged.is_empty() {
+                    expanded.insert(package_spec(package), toml::Value::Table(merged));
+                }
+            }
+            *packages = expanded;
+        } else {
+            packages.retain(|spec, _| profile_package_spec_matches(spec, units, index));
+        }
         if packages.is_empty() {
             filtered.remove("package");
         }
@@ -655,48 +935,50 @@ fn dev_profile_section(
 }
 
 fn profile_package_spec_matches(spec: &str, units: &[&Unit], index: &MetadataIndex<'_>) -> bool {
+    units.iter().any(|unit| {
+        index
+            .package(&unit.package)
+            .is_some_and(|package| profile_package_spec_matches_package(spec, package))
+    })
+}
+
+fn profile_package_spec_matches_package(spec: &str, package: &Package) -> bool {
     if spec == "*" {
         return true;
     }
     let (url_part, name, version) = parse_profile_package_spec(spec);
-    units.iter().any(|unit| {
-        let Some(package) = index.package(&unit.package) else {
-            return false;
-        };
-        if name.is_some_and(|expected| package.name.as_str() != expected) {
-            return false;
-        }
-        if version
-            .is_some_and(|expected| !version_spec_matches(&package.version.to_string(), expected))
-        {
-            return false;
-        }
-        let Some(url) = url_part else {
-            return true;
-        };
-        let normalized_url = normalize_spec_url(url);
-        let source_matches = package.source.as_ref().is_some_and(|source| {
-            let raw = source.repr.as_str();
-            let stripped = raw
-                .strip_prefix("registry+")
-                .or_else(|| raw.strip_prefix("sparse+"))
-                .or_else(|| raw.strip_prefix("git+"))
-                .unwrap_or(raw);
-            let base = stripped.split(['?', '#']).next().unwrap_or(stripped);
-            normalize_spec_url(base) == normalized_url || normalize_spec_url(raw) == normalized_url
-        });
-        let path_matches = package.source.is_none()
-            && url::Url::parse(url.strip_prefix("path+").unwrap_or(url))
-                .ok()
-                .and_then(|parsed| parsed.to_file_path().ok())
-                .is_some_and(|spec_dir| {
-                    package
-                        .manifest_path
-                        .parent()
-                        .is_some_and(|dir| dir.as_std_path() == spec_dir)
-                });
-        source_matches || path_matches
-    })
+    if name.is_some_and(|expected| package.name.as_str() != expected) {
+        return false;
+    }
+    if version.is_some_and(|expected| !version_spec_matches(&package.version.to_string(), expected))
+    {
+        return false;
+    }
+    let Some(url) = url_part else {
+        return true;
+    };
+    let normalized_url = normalize_spec_url(url);
+    let source_matches = package.source.as_ref().is_some_and(|source| {
+        let raw = source.repr.as_str();
+        let stripped = raw
+            .strip_prefix("registry+")
+            .or_else(|| raw.strip_prefix("sparse+"))
+            .or_else(|| raw.strip_prefix("git+"))
+            .unwrap_or(raw);
+        let base = stripped.split(['?', '#']).next().unwrap_or(stripped);
+        normalize_spec_url(base) == normalized_url || normalize_spec_url(raw) == normalized_url
+    });
+    let path_matches = package.source.is_none()
+        && url::Url::parse(url.strip_prefix("path+").unwrap_or(url))
+            .ok()
+            .and_then(|parsed| parsed.to_file_path().ok())
+            .is_some_and(|spec_dir| {
+                package
+                    .manifest_path
+                    .parent()
+                    .is_some_and(|dir| dir.as_std_path() == spec_dir)
+            });
+    source_matches || path_matches
 }
 
 fn parse_profile_package_spec(spec: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
@@ -1026,8 +1308,6 @@ mod tests {
             "debug = 1\n\
              [build-override]\n\
              opt-level = 2\n\
-             [package.\"*\"]\n\
-             opt-level = 3\n\
              [package.syn]\n\
              opt-level = 1\n\
              [package.\"syn@{syn_major}\"]\n\
@@ -1057,7 +1337,6 @@ mod tests {
         assert_eq!(dev["debug"].as_integer(), Some(1));
         assert_eq!(dev["build-override"]["opt-level"].as_integer(), Some(2));
         let packages = dev["package"].as_table().unwrap();
-        assert!(packages.contains_key("*"));
         assert!(packages.contains_key("syn"));
         assert!(packages.contains_key(&format!("syn@{syn_major}")));
         assert!(packages.contains_key(&format!("syn:{syn_ver}")));
@@ -1070,6 +1349,28 @@ mod tests {
         assert!(!packages.contains_key("syn@99"));
         assert!(!packages.contains_key("https://example.invalid/repo#syn"));
         assert!(!packages.contains_key("unrelated_member"));
+
+        // Wildcard overrides expand to non-workspace members only and merge
+        // with more specific overrides without leaking onto workspace members.
+        let wildcard_profile: toml::Table = "[package.\"*\"]\n\
+             debug-assertions = false\n\
+             opt-level = 3\n\
+             [package.syn]\n\
+             opt-level = 1\n"
+            .parse()
+            .unwrap();
+        let rendered = dev_profile_section(Some(&wildcard_profile), &units, &index);
+        let parsed: toml::Table = rendered.parse().unwrap();
+        let packages = parsed["profile"]["dev"]["package"].as_table().unwrap();
+        assert!(!packages.contains_key("*"));
+        assert!(!packages.contains_key(&package_spec(root_pkg)));
+        let syn_override = packages[&package_spec(syn_pkg)].as_table().unwrap();
+        assert_eq!(syn_override["debug-assertions"].as_bool(), Some(false));
+        assert_eq!(syn_override["opt-level"].as_integer(), Some(1));
+        assert_eq!(
+            dev_profile_section(Some(&wildcard_profile), &[&root_unit], &index),
+            ""
+        );
 
         // Non-unit package ID and git URL fragment variants.
         let missing_unit = Unit {

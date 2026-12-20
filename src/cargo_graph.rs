@@ -269,7 +269,7 @@ pub(crate) fn session_cache_key(
         return None;
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (env!("CARGO_PKG_VERSION"), "session-v2").hash(&mut hasher);
+    (env!("CARGO_PKG_VERSION"), "session-v3").hash(&mut hasher);
     manifest.hash(&mut hasher);
     selected.manifest_path.hash(&mut hasher);
     package_spec(selected).hash(&mut hasher);
@@ -426,6 +426,9 @@ impl SessionCacheKey {
             }
             let manifest_path = package.manifest_path.as_std_path();
             watched_file_paths.insert(manifest_path.to_path_buf());
+            if let Some(workspace_manifest) = owning_workspace_manifest(manifest_path) {
+                watched_file_paths.insert(workspace_manifest);
+            }
             if let Some(dir) = manifest_path.parent() {
                 for rel in ["src/lib.rs", "src/main.rs", "build.rs"] {
                     let path = dir.join(rel);
@@ -503,6 +506,35 @@ fn sorted_dir_entries(dir: &Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+pub(crate) fn owning_workspace_manifest(manifest_path: &Path) -> Option<PathBuf> {
+    let contents = fs::read_to_string(manifest_path).ok()?;
+    let table = contents.parse::<toml::Table>().ok()?;
+    if table.contains_key("workspace") {
+        return None;
+    }
+    let package_dir = manifest_path.parent()?;
+    if let Some(workspace) = table
+        .get("package")
+        .and_then(|package| package.get("workspace"))
+        .and_then(toml::Value::as_str)
+    {
+        let candidate = package_dir.join(workspace).join("Cargo.toml");
+        return Some(candidate.canonicalize().unwrap_or(candidate));
+    }
+    for ancestor in package_dir.ancestors().skip(1) {
+        let candidate = ancestor.join("Cargo.toml");
+        if candidate.is_file()
+            && fs::read_to_string(&candidate)
+                .ok()
+                .and_then(|raw| raw.parse::<toml::Table>().ok())
+                .is_some_and(|ancestor_table| ancestor_table.contains_key("workspace"))
+        {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    None
 }
 
 pub(crate) struct CargoSession {

@@ -171,14 +171,6 @@ fn write_markdown_impl(
             (content, None, true)
         }
         ResolvedHtml::Canonical(html) => {
-            if markdown_is_fresh(page, &markdown) {
-                return Ok(WrittenMarkdown {
-                    markdown,
-                    content: None,
-                    html: Some(html),
-                    redirect: false,
-                });
-            }
             let content = markdown_content_from_html(page, &html)?;
             (content, Some(html), false)
         }

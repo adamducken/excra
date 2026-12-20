@@ -6717,3 +6717,478 @@ pub type BufferResult<T> = Result<T, Buffer>;
         .contains("--signatures-only omits docblocks")
     );
 }
+
+#[test]
+fn shared_build_doc_fingerprints_track_freshness_independently_across_generations() {
+    // A -> B -> A with a shared build dir must not validate obsolete HTML.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "",
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Old;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let first = success(query(root, "use dep;", &["--section", "structs"]));
+    assert!(first.contains("Old"), "{first}");
+    let first_html = paths(&first, "source: ").remove(0);
+
+    // Switching Cargo config changes the docs directory while sharing build dir.
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(root.join(".cargo/config.toml"), "[net]\n").unwrap();
+    fs::write(root.join("dep/src/lib.rs"), "pub struct New;\n").unwrap();
+
+    let second = success(query(root, "use dep;", &["--section", "structs"]));
+    assert!(second.contains("New"), "{second}");
+    assert!(!second.contains("Old"), "{second}");
+    let second_html = paths(&second, "source: ").remove(0);
+    assert_ne!(first_html, second_html);
+
+    // Moving the config away returns to generation A without touching dep source.
+    fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+    let third = success(query(root, "use dep;", &["--section", "structs"]));
+    assert_eq!(paths(&third, "source: ")[0], first_html);
+    assert!(third.contains("New"), "{third}");
+    assert!(!third.contains("Old"), "{third}");
+    let third_md = fs::read_to_string(paths(&third, "markdown: ")[0].as_path()).unwrap();
+    assert!(third_md.contains("New"), "{third_md}");
+    assert!(!third_md.contains("Old"), "{third_md}");
+
+    let lookup_new = success(query(root, "use dep::New;", &[]));
+    assert!(lookup_new.contains("pub struct New;"), "{lookup_new}");
+    assert!(failure(query(root, "use dep::Old;", &[])).contains("not found"));
+
+    // Subsequent warm query on A stays fresh without re-documenting dep.
+    let fourth = query(root, "use dep::New;", &[]);
+    let fourth_stderr = String::from_utf8_lossy(&fourth.stderr).into_owned();
+    let _ = success(fourth);
+    assert!(
+        !fourth_stderr.contains("Documenting dep"),
+        "expected warm cache hit on A:\n{fourth_stderr}"
+    );
+}
+
+#[test]
+fn pinned_git_dependencies_recheck_custom_build_scripts_on_env_changes() {
+    // Pinned Git dependencies containing build.rs (direct or transitive)
+    // must let Cargo recheck build-script env invalidation on enable and disable.
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"inner\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &repo,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#![allow(unexpected_cfgs)]\npub struct InnerAlways;\n#[cfg(inner_extra)] pub struct InnerExtra;\n",
+    );
+    fs::write(
+        repo.join("inner/build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=INNER_EXTRA");
+    if std::env::var_os("INNER_EXTRA").is_some() {
+        println!("cargo:rustc-cfg=inner_extra");
+    }
+}
+"#,
+    )
+    .unwrap();
+    member(
+        &repo,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        "#![allow(unexpected_cfgs)]\npub use inner::*;\npub struct Always;\n#[cfg(extra)] pub struct Extra;\n",
+    );
+    fs::write(
+        repo.join("dep/build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-env-changed=EXTRA_API");
+    if std::env::var_os("EXTRA_API").is_some() {
+        println!("cargo:rustc-cfg=extra");
+    }
+}
+"#,
+    )
+    .unwrap();
+    init_git_repo(&repo);
+    let url = url::Url::from_directory_path(&repo).unwrap();
+    let cargo_home = dir.path().join("cargo-home");
+    let root = dir.path().join("consumer");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &root,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndep = {{ git = \"{url}\" }}\n"
+        ),
+        "pub use dep::Always;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--package", "app"])
+            .current_dir(&root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "false")
+            .output()
+            .unwrap(),
+    );
+
+    let run = |import: &str, extra_api: bool, inner_extra: bool| {
+        let mut command = query_command(&root, import, &[]);
+        command
+            .env("CARGO_HOME", &cargo_home)
+            .env_remove("EXTRA_API")
+            .env_remove("INNER_EXTRA");
+        if extra_api {
+            command.env("EXTRA_API", "1");
+        }
+        if inner_extra {
+            command.env("INNER_EXTRA", "1");
+        }
+        command.output().unwrap()
+    };
+
+    // Warm cache with neither env var set.
+    let warm = success(run("use dep;", false, false));
+    assert!(warm.contains("Always"), "{warm}");
+    assert!(failure(run("use dep::Extra;", false, false)).contains("not found"));
+    assert!(failure(run("use dep::InnerExtra;", false, false)).contains("not found"));
+
+    // Enabling EXTRA_API exposes dep::Extra; disabling hides it again.
+    let enabled = success(run("use dep::Extra;", true, false));
+    assert!(enabled.contains("pub struct Extra;"), "{enabled}");
+    assert!(failure(run("use dep::Extra;", false, false)).contains("not found"));
+
+    // Enabling INNER_EXTRA in a transitive build script exposes dep::InnerExtra; disabling hides it.
+    let transitive = success(run("use dep::InnerExtra;", false, true));
+    assert!(
+        transitive.contains("pub struct InnerExtra;"),
+        "{transitive}"
+    );
+    assert!(failure(run("use dep::InnerExtra;", false, false)).contains("not found"));
+}
+
+#[test]
+fn session_reuse_invalidates_when_external_workspace_inherited_dependencies_change() {
+    // Watch owning workspace manifests of path dependencies (both
+    // ancestor virtual workspaces and explicit `package.workspace` paths).
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Virtual workspace `ws` with ancestor discovery (`ws/dep`).
+    let ws = root.join("ws");
+    fs::create_dir(&ws).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"inner\"]\nresolver = \"3\"\n\
+         [workspace.dependencies]\ninner = { path = \"inner\", features = [\"extra\"] }\n",
+    )
+    .unwrap();
+    member(
+        &ws,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n",
+        "pub struct Base;\n#[cfg(feature = \"extra\")] pub struct Extra;\n",
+    );
+    member(
+        &ws,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ninner.workspace = true\n",
+        "pub use inner::*;\n",
+    );
+
+    // Explicit `package.workspace = "../explicit-ws"` outside parent chain.
+    let explicit_ws = root.join("explicit-ws");
+    fs::create_dir(&explicit_ws).unwrap();
+    fs::write(
+        explicit_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../explicit-dep\", \"../explicit-inner\"]\nresolver = \"3\"\n\
+         [workspace.dependencies]\nexplicit_inner = { package = \"explicit-inner\", path = \"../explicit-inner\", features = [\"extra\"] }\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "explicit-inner",
+        "[package]\nname = \"explicit-inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n",
+        "pub struct Base;\n#[cfg(feature = \"extra\")] pub struct ExplicitExtra;\n",
+    );
+    member(
+        root,
+        "explicit-dep",
+        "[package]\nname = \"explicit-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\nworkspace = \"../explicit-ws\"\n[dependencies]\nexplicit_inner.workspace = true\n",
+        "pub use explicit_inner::*;\n",
+    );
+
+    let consumer = root.join("consumer");
+    fs::create_dir(&consumer).unwrap();
+    fs::write(
+        consumer.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &consumer,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndep = { path = \"../../ws/dep\" }\nexplicit_dep = { package = \"explicit-dep\", path = \"../../explicit-dep\" }\n",
+        "pub use dep::Base as A;\npub use explicit_dep::Base as B;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&consumer)
+            .output()
+            .unwrap(),
+    );
+    let lock_before = fs::read(consumer.join("Cargo.lock")).unwrap();
+
+    // Warm both queries with inherited `extra` features enabled.
+    let warm_dep = success(query(&consumer, "use dep::Extra;", &[]));
+    assert!(warm_dep.contains("pub struct Extra;"), "{warm_dep}");
+    let warm_explicit = success(query(&consumer, "use explicit_dep::ExplicitExtra;", &[]));
+    assert!(
+        warm_explicit.contains("pub struct ExplicitExtra;"),
+        "{warm_explicit}"
+    );
+
+    // Drop inherited features ONLY in the external workspace roots (lockfile unchanged).
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"inner\"]\nresolver = \"3\"\n\
+         [workspace.dependencies]\ninner = { path = \"inner\", features = [] }\n",
+    )
+    .unwrap();
+    fs::write(
+        explicit_ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"../explicit-dep\", \"../explicit-inner\"]\nresolver = \"3\"\n\
+         [workspace.dependencies]\nexplicit_inner = { package = \"explicit-inner\", path = \"../explicit-inner\", features = [] }\n",
+    )
+    .unwrap();
+    assert_eq!(fs::read(consumer.join("Cargo.lock")).unwrap(), lock_before);
+
+    // Warm queries with the existing target directory must match clean target directory.
+    let warm_miss_dep = failure(query(&consumer, "use dep::Extra;", &[]));
+    assert!(warm_miss_dep.contains("not found"), "{warm_miss_dep}");
+    let warm_miss_explicit = failure(query(&consumer, "use explicit_dep::ExplicitExtra;", &[]));
+    assert!(
+        warm_miss_explicit.contains("not found"),
+        "{warm_miss_explicit}"
+    );
+    let warm_dep_structs = success(query(&consumer, "use dep;", &["--section", "structs"]));
+    assert!(warm_dep_structs.contains("Base"), "{warm_dep_structs}");
+    assert!(!warm_dep_structs.contains("Extra"), "{warm_dep_structs}");
+
+    let clean_target = dir.path().join("clean-target");
+    let clean_miss_dep = failure(
+        query_command(&consumer, "use dep::Extra;", &[])
+            .env("CARGO_TARGET_DIR", &clean_target)
+            .output()
+            .unwrap(),
+    );
+    assert!(clean_miss_dep.contains("not found"), "{clean_miss_dep}");
+    let clean_dep_structs = success(
+        query_command(&consumer, "use dep;", &["--section", "structs"])
+            .env("CARGO_TARGET_DIR", &clean_target)
+            .output()
+            .unwrap(),
+    );
+    let normalize_paths = |report: &str| {
+        report
+            .lines()
+            .filter(|line| !line.starts_with("source: ") && !line.starts_with("markdown: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        normalize_paths(&warm_dep_structs),
+        normalize_paths(&clean_dep_structs)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn editing_workspace_compiler_wrapper_in_place_recompiles_transitive_dependencies() {
+    // In-place wrapper script edits must invalidate isolated build_identity.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"api\", \"other\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "other",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#![allow(unexpected_cfgs)]\n#[cfg(one)] pub struct First;\n#[cfg(two)] pub struct Second;\n",
+    );
+    member(
+        root,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nother = { path = \"../other\" }\n",
+        "pub use other::*;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let wrapper = root.join("workspace-wrapper.sh");
+    let write_wrapper = |cfg_name: &str| {
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nrustc=\"$1\"\nshift\nif [ \"${{CARGO_PKG_NAME:-}}\" = \"other\" ]; then\n  exec \"$rustc\" \"$@\" --cfg {cfg_name}\nfi\nexec \"$rustc\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    write_wrapper("one");
+    let first = success(
+        query_command(root, "use api;", &["--section", "structs"])
+            .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+            .output()
+            .unwrap(),
+    );
+    assert!(first.contains("First"), "{first}");
+    assert!(!first.contains("Second"), "{first}");
+    let first_md_path = paths(&first, "markdown: ").remove(0);
+
+    // Edit the same wrapper script in place (version output unchanged).
+    write_wrapper("two");
+    let second = success(
+        query_command(root, "use api;", &["--section", "structs"])
+            .env("RUSTC_WORKSPACE_WRAPPER", &wrapper)
+            .output()
+            .unwrap(),
+    );
+    assert!(second.contains("Second"), "{second}");
+    assert!(!second.contains("First"), "{second}");
+    assert_ne!(paths(&second, "markdown: ")[0], first_md_path);
+
+    // Previous report remains intact.
+    let first_md_saved = fs::read_to_string(&first_md_path).unwrap();
+    assert!(first_md_saved.contains("First"), "{first_md_saved}");
+    assert!(!first_md_saved.contains("Second"), "{first_md_saved}");
+}
+
+#[test]
+fn wildcard_profile_overrides_apply_only_to_nonmembers_and_respect_specific_overrides() {
+    // [profile.dev.package."*"] applies only to non-workspace members.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let ws = root.join("ws");
+    fs::create_dir(&ws).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        r#"[workspace]
+members = ["app", "api", "other"]
+resolver = "3"
+
+[profile.dev]
+debug-assertions = true
+
+[profile.dev.package."*"]
+debug-assertions = false
+
+[profile.dev.package.ext-specific]
+debug-assertions = true
+"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "ext",
+        "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#[cfg(not(debug_assertions))] pub struct ExternalNoDebug;\n",
+    );
+    member(
+        root,
+        "ext-specific",
+        "[package]\nname = \"ext-specific\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#[cfg(debug_assertions)] pub struct SpecificWithDebug;\n",
+    );
+    member(
+        &ws,
+        "other",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#[cfg(debug_assertions)] pub struct MemberReal;\n",
+    );
+    member(
+        &ws,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\nother = { path = \"../other\" }\next = { path = \"../../ext\" }\next-specific = { path = \"../../ext-specific\" }\n",
+        "pub use other::MemberReal;\npub use ext::ExternalNoDebug;\npub use ext_specific::SpecificWithDebug;\n",
+    );
+    member(
+        &ws,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "pub use api::{MemberReal, ExternalNoDebug, SpecificWithDebug};\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(&ws)
+            .output()
+            .unwrap(),
+    );
+    success(
+        Command::new("cargo")
+            .args(["doc", "--offline", "--locked", "-p", "api", "--no-deps"])
+            .current_dir(&ws)
+            .output()
+            .unwrap(),
+    );
+
+    let report = success(query(
+        &ws,
+        "use api::{MemberReal, ExternalNoDebug, SpecificWithDebug};",
+        &[],
+    ));
+    assert!(report.contains("pub struct MemberReal;"), "{report}");
+    assert!(report.contains("pub struct ExternalNoDebug;"), "{report}");
+    assert!(report.contains("pub struct SpecificWithDebug;"), "{report}");
+}
