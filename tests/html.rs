@@ -7398,3 +7398,477 @@ fn custom_library_name_takes_precedence_over_standard_library_diagnostic() {
     );
     assert!(failure(query(root, "use std::fmt::Debug;", &[])).contains("standard library"));
 }
+#[test]
+fn unresolved_local_aliases_take_precedence_and_never_guess_wrong_dependency() {
+    // Local `use real as other;` must take precedence with #[cfg(test)],
+    // report uncertainty with unexpanded macro invocations, and keep `::other` distinct.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"api\", \"real\", \"other\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "real",
+        "[package]\nname = \"real\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Item { pub correct: bool }\n",
+    );
+    member(
+        root,
+        "other",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Item;\n",
+    );
+    member(
+        root,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nreal = { path = \"../real\" }\nother = { path = \"../other\" }\n",
+        r#"
+use real as other;
+#[doc(no_inline)] pub use other::Item;
+#[doc(no_inline)] pub use ::other::Item as ExplicitOther;
+#[cfg(test)] mod tests {}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "pub fn read(x: api::Item) -> bool { x.correct }\npub fn explicit() -> api::ExplicitOther { api::ExplicitOther }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Case 1: #[cfg(test)] mod tests {} does not prevent resolving `use real as other;`.
+    let aliased = success(query(root, "use api::Item;", &[]));
+    assert!(
+        aliased.contains("re-exported from: real 0.1.0"),
+        "{aliased}"
+    );
+    assert!(aliased.contains("pub correct: bool"), "{aliased}");
+    let explicit = success(query(root, "use api::ExplicitOther;", &[]));
+    assert!(
+        explicit.contains("re-exported from: other 0.1.0"),
+        "{explicit}"
+    );
+    assert!(explicit.contains("pub struct Item;"), "{explicit}");
+
+    // Case 2: Unrelated macro invocation makes alias target provenance uncertain;
+    // excra must fail explicitly rather than silently falling back to `other`,
+    // while leading `::other` still resolves to `other`.
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+macro_rules! noop { () => {}; }
+use real as other;
+#[doc(no_inline)] pub use other::Item;
+#[doc(no_inline)] pub use ::other::Item as ExplicitOther;
+noop!();
+"#,
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--locked", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let uncertain = failure(query(root, "use api::Item;", &[]));
+    assert!(
+        uncertain.contains("has no link") || uncertain.contains("unavailable"),
+        "{uncertain}"
+    );
+    let explicit_with_macro = success(query(root, "use api::ExplicitOther;", &[]));
+    assert!(
+        explicit_with_macro.contains("re-exported from: other 0.1.0"),
+        "{explicit_with_macro}"
+    );
+    assert!(
+        explicit_with_macro.contains("pub struct Item;"),
+        "{explicit_with_macro}"
+    );
+}
+
+#[test]
+fn inlined_external_modules_resolve_children_in_defining_crate_scope() {
+    // Inlined external module children must delegate to the defining unit
+    // regardless of whether the facade also has a same-named dependency.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"api\", \"real\", \"origin\", \"unrelated\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "origin",
+        "[package]\nname = \"origin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Item { pub inside_origin: bool }\n",
+    );
+    member(
+        root,
+        "real",
+        "[package]\nname = \"real\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nother = { package = \"origin\", path = \"../origin\" }\n",
+        "pub mod nested { #[doc(no_inline)] pub use other::Item; }\n",
+    );
+    member(
+        root,
+        "unrelated",
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Item;\n",
+    );
+    member(
+        root,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\nreal = { path = \"../real\" }\nnested = { package = \"unrelated\", path = \"../unrelated\" }\n",
+        "#[doc(inline)] pub use real::nested;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "pub fn test(x: api::nested::Item) -> bool { x.inside_origin }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let with_shadow = success(query(root, "use api::nested::Item;", &[]));
+    assert!(
+        with_shadow.contains("re-exported from: origin 0.1.0"),
+        "{with_shadow}"
+    );
+    assert!(with_shadow.contains("inside_origin: bool"), "{with_shadow}");
+
+    // Removing the same-named unrelated facade dependency yields the exact same origin definition.
+    fs::write(
+        root.join("api/Cargo.toml"),
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nreal = { path = \"../real\" }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let without_shadow = success(query(root, "use api::nested::Item;", &[]));
+    assert!(
+        without_shadow.contains("re-exported from: origin 0.1.0"),
+        "{without_shadow}"
+    );
+    assert!(
+        without_shadow.contains("inside_origin: bool"),
+        "{without_shadow}"
+    );
+}
+
+#[test]
+fn grouped_self_external_reexports_preserve_type_only_namespace_restriction() {
+    // `pub use other::Both::{self as MyTrait};` must return only the trait,
+    // while `pub use other::Both as BothKinds;` returns both trait and fn.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"api\", \"other\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "other",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "#![allow(non_snake_case)]\npub trait Both {}\npub fn Both() {}\n",
+    );
+    member(
+        root,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nother = { path = \"../other\" }\n",
+        r#"
+#[doc(no_inline)] pub use other::Both::{self as MyTrait};
+#[doc(no_inline)] pub use ::other::Both::{self as LeadingTrait};
+pub mod inner {
+    #[doc(no_inline)] pub use other::Both::{self as LocalOnly};
+}
+#[doc(no_inline)] pub use inner::LocalOnly as ChainedTrait;
+#[doc(no_inline)] pub use other::Both as BothKinds;
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "pub fn check<T: api::MyTrait + api::LeadingTrait + api::ChainedTrait + api::BothKinds>() { api::BothKinds(); }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    for alias in ["MyTrait", "LeadingTrait", "ChainedTrait"] {
+        let report = success(query(root, &format!("use api::{alias};"), &[]));
+        let pages = paths(&report, "source: ");
+        assert_eq!(pages.len(), 1, "{alias}: {report}");
+        assert!(
+            pages[0].ends_with("trait.Both.html"),
+            "{alias}: {:?}",
+            pages
+        );
+        assert!(!report.contains("pub fn Both"), "{alias}: {report}");
+    }
+
+    let both = success(query(root, "use api::BothKinds;", &[]));
+    let pages = paths(&both, "source: ");
+    assert_eq!(pages.len(), 2, "{both}");
+    assert!(pages.iter().any(|p| p.ends_with("trait.Both.html")));
+    assert!(pages.iter().any(|p| p.ends_with("fn.Both.html")));
+}
+#[test]
+fn inlined_globs_allow_disjoint_namespaces_while_rejecting_same_namespace_conflicts() {
+    // Disjoint trait + fn from distinct inlined globs both return, while
+    // two distinct traits in the same namespace remain ambiguous.
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#![allow(non_snake_case)]
+pub mod types { pub trait Mixed {} }
+pub mod funcs { pub fn Mixed() {} }
+#[doc(inline)] pub use types::*;
+#[doc(inline)] pub use funcs::*;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/lib.rs"),
+        "use alias::Mixed;\npub fn run<T: Mixed>() { Mixed(); }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--locked", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let report = success(query(root, "use alias::Mixed;", &[]));
+    let pages = paths(&report, "source: ");
+    assert_eq!(pages.len(), 2, "{report}");
+    assert!(pages.iter().any(|p| p.ends_with("trait.Mixed.html")));
+    assert!(pages.iter().any(|p| p.ends_with("fn.Mixed.html")));
+
+    // Second fixture: two distinct traits in the same type namespace must still fail.
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+pub mod first { pub trait Dup {} }
+pub mod second { pub trait Dup {} }
+#[doc(inline)] pub use first::*;
+#[doc(inline)] pub use second::*;
+"#,
+    )
+    .unwrap();
+    let err = failure(query(root, "use alias::Dup;", &[]));
+    assert!(err.contains("ambiguous"), "{err}");
+}
+
+#[test]
+fn qualified_crate_self_and_super_facade_reexports_follow_proven_external_targets() {
+    // crate::, self::, and super:: paths in facade re-export rows resolve
+    // through source evidence to external targets without affecting user import rules.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"api\", \"other\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "other",
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Item { pub from_other: u8 }\n",
+    );
+    member(
+        root,
+        "api",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nother = { path = \"../other\" }\n",
+        r#"
+use other as ext;
+pub mod local { pub struct LocalOnly; }
+#[doc(no_inline)] pub use crate::ext::Item as Absolute;
+#[doc(no_inline)] pub use self::ext::Item as SelfRel;
+#[doc(no_inline)] pub use crate::local::LocalOnly as LocalAbsolute;
+pub mod child {
+    #[doc(no_inline)] pub use super::ext::Item as SuperRel;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\napi = { path = \"../api\" }\n",
+        "pub fn check(a: api::Absolute, b: api::SelfRel, c: api::child::SuperRel, _: api::LocalAbsolute) -> u8 { a.from_other + b.from_other + c.from_other }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    for path in ["api::Absolute", "api::SelfRel", "api::child::SuperRel"] {
+        let report = success(query(root, &format!("use {path};"), &[]));
+        assert!(
+            report.contains("re-exported from: other 0.1.0"),
+            "{path}: {report}"
+        );
+        assert!(report.contains("pub from_other: u8"), "{path}: {report}");
+    }
+
+    let local = success(query(root, "use api::LocalAbsolute;", &[]));
+    assert!(local.contains("pub struct LocalOnly;"), "{local}");
+    assert!(!local.contains("re-exported from:"), "{local}");
+
+    for forbidden in ["use crate::foo;", "use self::foo;", "use super::foo;"] {
+        assert!(
+            failure(query(root, forbidden, &[]))
+                .contains("only external crate use paths are supported")
+        );
+    }
+}
+#[test]
+fn missing_cached_item_and_module_pages_trigger_repair_while_absent_items_do_not() {
+    // Partial cache loss (item page or nested module dir removed while
+    // crate index stays intact) repairs once under lock; genuinely absent items do not.
+    let dir = project();
+    let root = dir.path();
+
+    // Path dependency: item page loss and nested module loss.
+    let warm_item = success(query(root, "use alias::Record;", &[]));
+    let record_html = paths(&warm_item, "source: ").remove(0);
+    let index_html = record_html.parent().unwrap().join("index.html");
+    let record_md = record_html.with_extension("md");
+    assert!(index_html.is_file() && record_html.is_file() && record_md.is_file());
+
+    fs::remove_file(&record_html).unwrap();
+    let repaired_item = success(query(root, "use alias::Record;", &[]));
+    assert!(
+        repaired_item.contains("pub struct Record"),
+        "{repaired_item}"
+    );
+    assert!(record_html.is_file());
+
+    let warm_nested = success(query(root, "use alias::nested::Item;", &[]));
+    let nested_item_html = paths(&warm_nested, "source: ").remove(0);
+    let nested_dir = nested_item_html.parent().unwrap().to_path_buf();
+    fs::remove_dir_all(&nested_dir).unwrap();
+    assert!(index_html.is_file());
+    let repaired_nested = success(query(root, "use alias::nested::Item;", &[]));
+    assert!(
+        repaired_nested.contains("pub struct Item;"),
+        "{repaired_nested}"
+    );
+    assert!(nested_item_html.is_file());
+
+    // Pinned Git dependency (uses .doc-ready fast path).
+    let git_dir = TempDir::new().unwrap();
+    let repo = git_dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    member(
+        &repo,
+        "git-api",
+        "[package]\nname = \"git-api\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "pub struct Current;\npub mod nested { pub struct Deep; }\n",
+    );
+    let crate_dir = repo.join("git-api");
+    init_git_repo(&crate_dir);
+    let url = url::Url::from_directory_path(&crate_dir).unwrap();
+    let cargo_home = git_dir.path().join("cargo-home");
+    let consumer = git_dir.path().join("consumer");
+    fs::create_dir(&consumer).unwrap();
+    fs::write(
+        consumer.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &consumer,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngit-api = {{ git = \"{url}\" }}\n"
+        ),
+        "pub use git_api::{Current, nested::Deep};\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--package", "app"])
+            .current_dir(&consumer)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "false")
+            .output()
+            .unwrap(),
+    );
+
+    let run_git = |import: &str| {
+        query_command(&consumer, import, &[])
+            .env("CARGO_HOME", &cargo_home)
+            .output()
+            .unwrap()
+    };
+
+    let git_warm = success(run_git("use git_api::Current;"));
+    let git_current_html = paths(&git_warm, "source: ").remove(0);
+    let git_index_html = git_current_html.parent().unwrap().join("index.html");
+
+    // Genuinely absent item must NOT trigger regeneration on the warm Git cache.
+    let absent = run_git("use git_api::NeverExisted;");
+    let absent_stderr = failure(absent);
+    assert!(absent_stderr.contains("not found"), "{absent_stderr}");
+    assert!(
+        !absent_stderr.contains("Documenting") && !absent_stderr.contains("Finished"),
+        "genuinely absent item must not trigger regeneration:\n{absent_stderr}"
+    );
+
+    // Removing only struct.Current.html (leaving index and Markdown intact) triggers repair.
+    fs::remove_file(&git_current_html).unwrap();
+    assert!(git_index_html.is_file() && git_current_html.with_extension("md").is_file());
+    let git_repaired = success(run_git("use git_api::Current;"));
+    assert!(
+        git_repaired.contains("pub struct Current;"),
+        "{git_repaired}"
+    );
+    assert!(git_current_html.is_file());
+
+    // Removing nested module dir (leaving root index intact) triggers repair.
+    let git_nested = success(run_git("use git_api::nested::Deep;"));
+    let git_deep_html = paths(&git_nested, "source: ").remove(0);
+    fs::remove_dir_all(git_deep_html.parent().unwrap()).unwrap();
+    assert!(git_index_html.is_file());
+    let git_nested_repaired = success(run_git("use git_api::nested::Deep;"));
+    assert!(
+        git_nested_repaired.contains("pub struct Deep;"),
+        "{git_nested_repaired}"
+    );
+    assert!(git_deep_html.is_file());
+}

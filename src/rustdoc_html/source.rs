@@ -2,9 +2,10 @@ use super::syntax::{
     ModuleDeriveScope, SourceContext, SourceQuery, declaration, declaration_binding, documented,
     exported_macros, foreign_attributes, foreign_binding, has_serde_derive,
     is_plain_non_derive_attribute, item_attributes, module_items, module_items_with_visited,
-    plain_attributes, safe_item_attributes, visibility_accessible,
+    plain_attributes, plain_items_in_scope, safe_item_attributes, visibility_accessible,
 };
 use super::{ExternalCrate, HtmlItem, kind_namespace, local_link, page_kind};
+use crate::cargo_graph::UnitKey;
 use crate::imports::identifier_key;
 use cargo_metadata::PackageId;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,13 @@ pub(super) fn external_definition(
     path: &[String],
     kind: &str,
 ) -> Option<ExternalDefinition> {
+    if path.is_empty() {
+        return Some(if kind == "index" {
+            ExternalDefinition::Item(Vec::new())
+        } else {
+            ExternalDefinition::OtherKind
+        });
+    }
     let context = SourceContext {
         edition_2015,
         external_source: Some(source.to_path_buf()),
@@ -639,6 +647,230 @@ pub(super) fn declared_reexport(
     None
 }
 
+pub(super) fn inlined_external_module(
+    docs: &Path,
+    external_crates: &[ExternalCrate],
+    context: &SourceContext,
+    item: &HtmlItem,
+) -> Option<(UnitKey, Vec<String>)> {
+    inlined_external_module_inner(docs, external_crates, context, item, &mut HashSet::new())
+}
+
+fn inlined_external_module_inner(
+    docs: &Path,
+    external_crates: &[ExternalCrate],
+    context: &SourceContext,
+    item: &HtmlItem,
+    visited: &mut HashSet<PathBuf>,
+) -> Option<(UnitKey, Vec<String>)> {
+    if item.fragment.is_some() || page_kind(&item.page) != Some("index") {
+        return None;
+    }
+    if !visited.insert(item.page.clone()) {
+        return None;
+    }
+    let relative = item.page.strip_prefix(docs).ok()?;
+    let module_dir = relative.parent()?;
+    let parent_dir = module_dir.parent()?;
+    if parent_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let name = module_dir.file_name()?.to_str()?;
+    let (parent_module, module_items) = module_items(docs, context, parent_dir)?;
+    let items = module_items.items();
+    // A local `mod <name>` declaration owns this module.
+    if items.iter().any(|item| {
+        declaration(item).is_some_and(|(ident, declared)| {
+            declared == "index" && identifier_key(&ident.to_string()) == name
+        })
+    }) {
+        return None;
+    }
+    let parent_unit = context.unit.as_ref()?;
+    let lookup_crate = |crate_name: &str| -> Option<&ExternalCrate> {
+        let mut matches = external_crates
+            .iter()
+            .filter(|dep| dep.parent == *parent_unit && dep.name == crate_name);
+        let first = matches.next()?;
+        if matches.any(|other| other.unit != first.unit) {
+            return None;
+        }
+        Some(first)
+    };
+    let mut targets = Vec::new();
+    for ast_item in items {
+        match ast_item {
+            syn::Item::Use(use_item) if matches!(use_item.vis, syn::Visibility::Public(_)) => {
+                let mut origins = Vec::new();
+                reexport_targets(&use_item.tree, &mut Vec::new(), name, &mut origins);
+                targets.extend(
+                    origins
+                        .into_iter()
+                        .filter(|(import, _)| import.namespaces() & 1 != 0)
+                        .map(|(import, path)| {
+                            (
+                                import == ImportKind::Glob,
+                                use_item.leading_colon.is_some(),
+                                path,
+                                plain_attributes(&use_item.attrs)
+                                    && context.enabled(&use_item.attrs) == Some(true),
+                            )
+                        }),
+                );
+            }
+            syn::Item::ExternCrate(ec) if matches!(ec.vis, syn::Visibility::Public(_)) => {
+                let bound = ec.rename.as_ref().map_or(&ec.ident, |(_, alias)| alias);
+                if identifier_key(&bound.to_string()) == name && ec.ident != "self" {
+                    targets.push((
+                        false,
+                        true,
+                        vec![identifier_key(&ec.ident.to_string()).into_owned()],
+                        plain_attributes(&ec.attrs) && context.enabled(&ec.attrs) == Some(true),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    targets.sort_by_key(|(glob, _, _, _)| *glob);
+    let total_targets = targets.len();
+    let mut resolved: Vec<(bool, (UnitKey, Vec<String>))> = Vec::new();
+    for (glob, absolute, path, unconditional) in targets {
+        if glob && resolved.iter().any(|(is_glob, _)| !is_glob) {
+            continue;
+        }
+        if !unconditional {
+            return None;
+        }
+        if glob && !complete_for_name(context, &parent_module, items, name, 1) {
+            return None;
+        }
+        let target = resolve_source_path(
+            docs,
+            context,
+            &parent_module,
+            absolute,
+            path,
+            1,
+            &mut HashSet::new(),
+        )?;
+        match target {
+            SourcePath::External(ext_path) => {
+                let (crate_name, tail) = ext_path.split_first()?;
+                let dep = lookup_crate(crate_name)?;
+                if glob && total_targets > 1 {
+                    match external_definition(&dep.source, dep.edition_2015, tail, "index") {
+                        Some(ExternalDefinition::OtherKind) => continue,
+                        Some(ExternalDefinition::Item(_) | ExternalDefinition::Reexport(_)) => {}
+                        None => return None,
+                    }
+                }
+                resolved.push((glob, (dep.unit.clone(), tail.to_vec())));
+            }
+            SourcePath::Local(local_path) => {
+                let (local_name, parents) = local_path.split_last()?;
+                let mut page = docs.to_path_buf();
+                page.extend(parents);
+                page = page.join(local_name).join("index.html");
+                if !page.is_file() {
+                    return None;
+                }
+                let delegated = inlined_external_module_inner(
+                    docs,
+                    external_crates,
+                    context,
+                    &HtmlItem::new(page),
+                    visited,
+                )?;
+                resolved.push((glob, delegated));
+            }
+        }
+    }
+    let explicit = resolved.iter().any(|(glob, _)| !glob);
+    let unique = resolved
+        .into_iter()
+        .filter(|(glob, _)| !explicit || !glob)
+        .map(|(_, target)| target)
+        .collect::<HashSet<_>>();
+    if unique.len() == 1 {
+        unique.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn complete_for_name(
+    context: &SourceContext,
+    scope: &Path,
+    items: &[syn::Item],
+    name: &str,
+    namespaces: u8,
+) -> bool {
+    let derive_scope = ModuleDeriveScope::from_items(items, context);
+    if !plain_items_in_scope(items, &derive_scope) {
+        return false;
+    }
+    items.iter().all(|item| {
+        let Some(attrs) = item_attributes(item) else {
+            return false;
+        };
+        if context.enabled(attrs) == Some(true) {
+            return match item {
+                syn::Item::ForeignMod(block) => block.items.iter().all(|foreign| {
+                    let Some(f_attrs) = foreign_attributes(foreign) else {
+                        return false;
+                    };
+                    context.enabled(f_attrs) == Some(true)
+                        || !foreign_binding(foreign).is_some_and(|(ident, binding, _)| {
+                            binding & namespaces != 0 && identifier_key(&ident.to_string()) == name
+                        })
+                }),
+                _ => true,
+            };
+        }
+        // Item has unknown `#[cfg(...)]`: safe only if it cannot introduce a
+        // binding for `name` in any of `namespaces`.
+        match item {
+            syn::Item::Use(use_item) => {
+                let mut targets = Vec::new();
+                reexport_targets(&use_item.tree, &mut Vec::new(), name, &mut targets);
+                !targets
+                    .iter()
+                    .any(|(kind, _)| kind.namespaces() & namespaces != 0)
+            }
+            syn::Item::ExternCrate(ec) => {
+                namespaces & 1 == 0
+                    || identifier_key(
+                        &ec.rename
+                            .as_ref()
+                            .map_or(&ec.ident, |(_, ident)| ident)
+                            .to_string(),
+                    ) != name
+            }
+            syn::Item::ForeignMod(block) => block.items.iter().all(|foreign| {
+                !foreign_binding(foreign).is_some_and(|(ident, binding, _)| {
+                    binding & namespaces != 0 && identifier_key(&ident.to_string()) == name
+                })
+            }),
+            syn::Item::Macro(mac) => match &mac.ident {
+                Some(ident) => namespaces & 4 == 0 || identifier_key(&ident.to_string()) != name,
+                None => false,
+            },
+            syn::Item::Mod(module) => {
+                let same_mod_name =
+                    namespaces & 1 != 0 && identifier_key(&module.ident.to_string()) == name;
+                let could_export_root_macro =
+                    namespaces & 4 != 0 && scope.components().count() == 1;
+                !same_mod_name && !could_export_root_macro
+            }
+            syn::Item::Impl(_) => true,
+            _ => !declaration_binding(item).is_some_and(|(ident, binding, _)| {
+                binding & namespaces != 0 && identifier_key(&ident.to_string()) == name
+            }),
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum SourcePath {
     Local(Vec<String>),
@@ -761,8 +993,7 @@ fn resolve_source_path_uncached(
             return Some(SourcePath::External(path));
         }
         if external_only {
-            return context
-                .complete_items(items)
+            return complete_for_name(context, &scope, items, name, 1)
                 .then_some(SourcePath::External(path));
         }
         let requested = if path.len() > 1 { 1 } else { namespaces };
@@ -784,7 +1015,7 @@ fn resolve_source_path_uncached(
                         {
                             return None;
                         }
-                        aliases.push((item.leading_colon.is_some(), target));
+                        aliases.push((item.leading_colon.is_some(), target, kind.namespaces()));
                     }
                 }
             }
@@ -799,14 +1030,14 @@ fn resolve_source_path_uncached(
         }
         if !aliases.is_empty() {
             let mut definitions = HashSet::new();
-            for (absolute, alias_path) in aliases {
+            for (absolute, alias_path, kind_ns) in aliases {
                 let definition = resolve_source_path(
                     docs,
                     context,
                     &scope,
                     absolute,
                     alias_path,
-                    requested,
+                    requested & kind_ns,
                     &mut visited.clone(),
                 )?;
                 if let SourcePath::Local(path) = &definition
@@ -884,8 +1115,7 @@ fn resolve_source_path_uncached(
                 && base.len() == 1
                 && exported_macros(docs, context, &scope, items, name).found)
         {
-            return context
-                .complete_items(items)
+            return complete_for_name(context, &scope, items, name, requested)
                 .then_some(SourcePath::External(path));
         }
         base.push(path.remove(0));
@@ -1101,7 +1331,7 @@ pub(super) enum ImportKind {
 }
 
 impl ImportKind {
-    fn namespaces(self) -> u8 {
+    pub(super) fn namespaces(self) -> u8 {
         if self == Self::SelfOnly { 1 } else { 1 | 2 | 4 }
     }
 }

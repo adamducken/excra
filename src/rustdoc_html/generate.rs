@@ -272,6 +272,7 @@ pub(crate) struct Documentation {
     fresh: bool,
     external_crates: Vec<ExternalCrate>,
     source_context: SourceContext,
+    invocation: Option<DocInvocation>,
     _generation_lock: fs::File,
 }
 
@@ -280,12 +281,14 @@ impl Documentation {
         HtmlLookup::new(&self.directory, &self.external_crates, &self.source_context)
     }
 
-    pub(crate) fn convert_all(&self, crate_name: &str) -> Result<(), String> {
+    pub(crate) fn convert_all(&mut self, crate_name: &str) -> Result<(), String> {
         convert_crate(
             &self.directory,
             &self.directory.join(crate_name),
             self.fresh,
-        )
+        )?;
+        self.fresh = true;
+        Ok(())
     }
 
     pub(crate) fn ensure_markdown_pages(
@@ -294,6 +297,19 @@ impl Documentation {
         filter: &SectionFilter,
     ) -> Result<HashMap<PathBuf, PageMarkdown>, String> {
         ensure_markdown_pages(&self.directory, pages, self.fresh, filter)
+    }
+
+    pub(crate) fn regenerate(&mut self, crate_name: &str) -> Result<(), String> {
+        let invocation = self
+            .invocation
+            .as_ref()
+            .ok_or_else(|| "documentation cache cannot be regenerated".to_string())?;
+        let _ = fs::remove_file(&invocation.doc_ready_stamp);
+        let _ = fs::remove_file(self.directory.join(crate_name).join("index.html"));
+        let (docs, _) = invocation.run(true)?;
+        self.directory = docs;
+        self.fresh = false;
+        Ok(())
     }
 }
 
@@ -700,6 +716,7 @@ pub(crate) fn generate(
             serde_crates,
         ),
         external_crates,
+        invocation: Some(invocation),
         _generation_lock: generation_lock,
     })
 }
@@ -1192,6 +1209,7 @@ mod tests {
             fresh: true,
             external_crates: Vec::new(),
             source_context: SourceContext::default(),
+            invocation: None,
             _generation_lock: generation_lock,
         };
         let markdown = docs.directory.join("fn.item.md");

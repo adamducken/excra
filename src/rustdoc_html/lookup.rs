@@ -1,20 +1,49 @@
 use super::page::{ParsedPage, Reexport, extract_item_decl, item_namespaces, parse_reexport_code};
 use super::source::{
-    ItemIdentity, SourceBindings, SourcePath, declared_reexport, item_identity,
-    omitted_source_glob_namespaces, resolve_source_path, source_bindings, source_glob_bindings,
-    source_struct_namespaces,
+    ImportKind, ItemIdentity, SourceBindings, SourcePath, declared_reexport,
+    inlined_external_module, item_identity, omitted_source_glob_namespaces, reexport_targets,
+    resolve_source_path, source_bindings, source_glob_bindings, source_struct_namespaces,
 };
-use super::syntax::{SourceContext, contains_glob, declaration_binding, documented, module_items};
+use super::syntax::{SourceContext, contains_glob, documented, module_items, plain_attributes};
 use super::{
-    ExternalCrate, HtmlItem, is_external_url, local_link, page_kind, read_html, type_kind,
+    ExternalCrate, HtmlItem, is_external_url, kind_namespace, local_link, missing_local_page,
+    normalize_lexically, page_kind, read_html,
 };
 use crate::cargo_graph::UnitKey;
 #[cfg(test)]
 use crate::imports::ImportPath;
 use crate::imports::identifier_key;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LookupError {
+    MissingCachedPage(PathBuf),
+    Other(String),
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCachedPage(path) => write!(
+                formatter,
+                "cached rustdoc HTML page {} is unavailable (missing from documentation cache)",
+                path.display()
+            ),
+            Self::Other(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for LookupError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ExternalTarget {
@@ -27,6 +56,7 @@ pub(crate) struct PendingExternal {
     pub(crate) unit: UnitKey,
     pub(crate) path: Vec<String>,
     pub(crate) self_parent: bool,
+    pub(crate) namespaces: u8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,7 +75,7 @@ struct CollectedCandidates {
     local: Vec<(HtmlItem, u8)>,
     external: Vec<(ExternalTarget, u8)>,
     uncertain: bool,
-    unavailable: Option<String>,
+    unavailable: Option<LookupError>,
 }
 
 struct Bindings {
@@ -71,7 +101,7 @@ pub(crate) struct HtmlLookup<'a> {
     source_context: SourceContext,
     redirects: HashMap<PathBuf, RedirectTarget>,
     item_decls: HashMap<PathBuf, Option<String>>,
-    completed: HashMap<(HtmlItem, String, bool), Result<CandidateSet, String>>,
+    completed: HashMap<(HtmlItem, String, u8), Result<CandidateSet, LookupError>>,
     #[cfg(test)]
     expansions: usize,
 }
@@ -106,8 +136,16 @@ impl<'a> HtmlLookup<'a> {
             .cloned()
             .chain(import.item.iter().cloned())
             .collect::<Vec<_>>();
-        let outcome =
-            self.find_target(crate_name, &path, import.self_parent, &import.full_path())?;
+        let namespaces = if import.self_parent { 1 } else { 1 | 2 | 4 };
+        let outcome = self
+            .find_target(
+                crate_name,
+                &path,
+                import.self_parent,
+                namespaces,
+                &import.full_path(),
+            )
+            .map_err(|error| error.to_string())?;
         if outcome.pages.is_empty() {
             return Err(format!(
                 "item '{}' not found in rustdoc HTML",
@@ -122,13 +160,20 @@ impl<'a> HtmlLookup<'a> {
         crate_name: &str,
         path: &[String],
         self_parent: bool,
+        allowed_namespaces: u8,
         display_path: &str,
-    ) -> Result<LookupOutcome, String> {
+    ) -> Result<LookupOutcome, LookupError> {
         let mut item = HtmlItem::new(self.docs.join(crate_name).join("index.html"));
         if path.is_empty() {
             item = self.follow_redirect(&item)?;
+            let ns = allowed_namespaces & 1;
+            let pages = if ns != 0 {
+                vec![(item.page, ns)]
+            } else {
+                Vec::new()
+            };
             return Ok(LookupOutcome {
-                pages: vec![(item.page, 1)],
+                pages,
                 external: Vec::new(),
             });
         }
@@ -138,9 +183,11 @@ impl<'a> HtmlLookup<'a> {
             item = self.follow_redirect(&item)?;
             let name = identifier_key(segment);
             if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
-                return Err(format!("item '{display_path}' has no rustdoc HTML page"));
+                return Err(LookupError::Other(format!(
+                    "item '{display_path}' has no rustdoc HTML page"
+                )));
             }
-            let candidates = self.candidates(&item, name.as_ref(), true)?;
+            let candidates = self.candidates(&item, name.as_ref(), 1)?;
             for (target, _) in candidates.external {
                 let mut next_path = target.path;
                 next_path.extend_from_slice(&path[index + 1..]);
@@ -148,10 +195,32 @@ impl<'a> HtmlLookup<'a> {
                     unit: target.unit,
                     path: next_path,
                     self_parent,
+                    namespaces: allowed_namespaces,
                 });
             }
             match candidates.local.as_slice() {
-                [(next, _)] => item = next.clone(),
+                [(next, _)] => {
+                    let next = self.follow_redirect(next)?;
+                    if let Some((unit, mut target_path)) = inlined_external_module(
+                        self.docs,
+                        self.external_crates,
+                        &self.source_context,
+                        &next,
+                    ) {
+                        target_path.extend_from_slice(&path[index + 1..]);
+                        external.push(PendingExternal {
+                            unit,
+                            path: target_path,
+                            self_parent,
+                            namespaces: allowed_namespaces,
+                        });
+                        return Ok(LookupOutcome {
+                            pages: Vec::new(),
+                            external,
+                        });
+                    }
+                    item = next;
+                }
                 [] => {
                     return Ok(LookupOutcome {
                         pages: Vec::new(),
@@ -159,57 +228,112 @@ impl<'a> HtmlLookup<'a> {
                     });
                 }
                 _ => {
-                    return Err(format!(
+                    return Err(LookupError::Other(format!(
                         "ambiguous rustdoc HTML matches for item '{display_path}'; cannot establish one canonical definition"
-                    ));
+                    )));
                 }
             }
         }
         item = self.follow_redirect(&item)?;
         if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
-            return Err(format!("item '{display_path}' has no rustdoc HTML page"));
+            return Err(LookupError::Other(format!(
+                "item '{display_path}' has no rustdoc HTML page"
+            )));
+        }
+        let terminal_ns = if self_parent {
+            allowed_namespaces & 1
+        } else {
+            allowed_namespaces
+        };
+        if terminal_ns == 0 {
+            return Ok(LookupOutcome {
+                pages: Vec::new(),
+                external,
+            });
         }
         let terminal = identifier_key(&path[last]);
-        let candidates = self.candidates(&item, terminal.as_ref(), self_parent)?;
-        for (target, _) in candidates.external {
-            external.push(PendingExternal {
-                unit: target.unit,
-                path: target.path,
-                self_parent,
-            });
+        let candidates = self.candidates(&item, terminal.as_ref(), terminal_ns)?;
+        for (target, ns) in candidates.external {
+            let next_ns = ns & terminal_ns;
+            if next_ns != 0 {
+                external.push(PendingExternal {
+                    unit: target.unit,
+                    path: target.path,
+                    self_parent,
+                    namespaces: next_ns,
+                });
+            }
         }
         let mut pages: Vec<(PathBuf, u8)> = Vec::with_capacity(candidates.local.len());
         for (candidate, ns) in candidates.local {
+            let active_ns = ns & terminal_ns;
+            if active_ns == 0 {
+                continue;
+            }
             let candidate = self.follow_redirect(&candidate)?;
             if self_parent && !matches!(candidate.kind(), Some("index" | "enum" | "trait")) {
-                return Err(format!(
+                return Err(LookupError::Other(format!(
                     "item '{display_path}' cannot be a self import parent; expected a module, enum, or trait"
-                ));
+                )));
             }
             if let Some(existing) = pages.iter_mut().find(|(page, _)| page == &candidate.page) {
-                existing.1 |= ns;
+                existing.1 |= active_ns;
             } else {
-                pages.push((candidate.page, ns));
+                pages.push((candidate.page, active_ns));
             }
         }
         Ok(LookupOutcome { pages, external })
     }
 
-    fn page(&self, path: &Path) -> Result<Rc<ParsedPage>, String> {
-        self.source_context.parsed_page(path)
+    fn resolve_local_link(&self, directory: &Path, href: &str) -> Result<HtmlItem, LookupError> {
+        local_link(self.docs, directory, href).map_err(|message| {
+            if let Some(missing) = missing_local_page(self.docs, directory, href) {
+                LookupError::MissingCachedPage(missing)
+            } else {
+                LookupError::Other(message)
+            }
+        })
     }
 
-    fn item_decl(&mut self, path: &Path) -> Result<Option<String>, String> {
+    fn read_cached_html(&self, page: &Path) -> Result<String, LookupError> {
+        read_html(page).map_err(|message| {
+            if fs::metadata(page)
+                .err()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+                && normalize_lexically(page).starts_with(normalize_lexically(self.docs))
+            {
+                LookupError::MissingCachedPage(page.to_path_buf())
+            } else {
+                LookupError::Other(message)
+            }
+        })
+    }
+
+    fn page(&self, path: &Path) -> Result<Rc<ParsedPage>, LookupError> {
+        self.source_context.parsed_page(path).map_err(|message| {
+            if fs::metadata(path)
+                .err()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+                && normalize_lexically(path).starts_with(normalize_lexically(self.docs))
+            {
+                LookupError::MissingCachedPage(path.to_path_buf())
+            } else {
+                LookupError::Other(message)
+            }
+        })
+    }
+
+    fn item_decl(&mut self, path: &Path) -> Result<Option<String>, LookupError> {
         if let Some(decl) = self.item_decls.get(path) {
             return Ok(decl.clone());
         }
-        let html = read_html(path)?;
+        let html = self.read_cached_html(path)?;
         let decl = extract_item_decl(&html).map(str::to_string);
         self.item_decls.insert(path.to_path_buf(), decl.clone());
         Ok(decl)
     }
 
-    fn follow_redirect(&mut self, item: &HtmlItem) -> Result<HtmlItem, String> {
+    fn follow_redirect(&mut self, item: &HtmlItem) -> Result<HtmlItem, LookupError> {
         let mut item = item.clone();
         let mut visited = HashSet::new();
         loop {
@@ -217,7 +341,7 @@ impl<'a> HtmlLookup<'a> {
                 Some(RedirectTarget::Canonical) => return Ok(item),
                 Some(RedirectTarget::Redirect(next)) => {
                     if !visited.insert(item.page.clone()) {
-                        return Err("cycle in rustdoc HTML redirects".into());
+                        return Err(LookupError::Other("cycle in rustdoc HTML redirects".into()));
                     }
                     item = HtmlItem {
                         page: next.page.clone(),
@@ -227,7 +351,7 @@ impl<'a> HtmlLookup<'a> {
                 }
                 None => {}
             }
-            let html = read_html(&item.page)?;
+            let html = self.read_cached_html(&item.page)?;
             if html.contains("<main") {
                 if matches!(page_kind(&item.page), Some("struct" | "enum")) {
                     self.item_decls
@@ -239,17 +363,19 @@ impl<'a> HtmlLookup<'a> {
                 return Ok(item);
             }
             if !visited.insert(item.page.clone()) {
-                return Err("cycle in rustdoc HTML redirects".into());
+                return Err(LookupError::Other("cycle in rustdoc HTML redirects".into()));
             }
             let href = html
                 .split_once("URL=")
                 .and_then(|(_, tail)| tail.split('"').next())
-                .ok_or_else(|| format!("{} is not a rustdoc HTML page", item.page.display()))?;
-            let next = local_link(
-                self.docs,
-                item.page.parent().expect("page has a parent"),
-                href,
-            )?;
+                .ok_or_else(|| {
+                    LookupError::Other(format!(
+                        "{} is not a rustdoc HTML page",
+                        item.page.display()
+                    ))
+                })?;
+            let next =
+                self.resolve_local_link(item.page.parent().expect("page has a parent"), href)?;
             self.redirects
                 .insert(item.page.clone(), RedirectTarget::Redirect(next.clone()));
             item = HtmlItem {
@@ -263,14 +389,14 @@ impl<'a> HtmlLookup<'a> {
         &mut self,
         item: &HtmlItem,
         name: &str,
-        type_only: bool,
-    ) -> Result<CandidateSet, String> {
+        namespaces: u8,
+    ) -> Result<CandidateSet, LookupError> {
         let item = self.follow_redirect(item)?;
-        let key = (item.clone(), name.to_string(), type_only);
+        let key = (item.clone(), name.to_string(), namespaces);
         if let Some(result) = self.completed.get(&key) {
             return result.clone();
         }
-        let result = self.collect_candidates(&item, name, type_only).and_then(
+        let result = self.collect_candidates(&item, name, namespaces).and_then(
             |CollectedCandidates {
                  local: mut items,
                  mut external,
@@ -316,17 +442,17 @@ impl<'a> HtmlLookup<'a> {
                     }
                 }
                 if same_namespace_conflict {
-                    return Err(format!(
+                    return Err(LookupError::Other(format!(
                         "ambiguous rustdoc HTML matches for '{name}'; cannot establish one canonical definition"
-                    ));
+                    )));
                 }
                 if let Some(error) = unavailable {
                     return Err(error);
                 }
                 if uncertain && (!items.is_empty() || !external.is_empty()) {
-                    return Err(format!(
+                    return Err(LookupError::Other(format!(
                         "cannot establish binding '{name}' through a glob: source bindings are incomplete"
-                    ));
+                    )));
                 }
                 items.sort_by(|left, right| {
                     left.1
@@ -348,16 +474,16 @@ impl<'a> HtmlLookup<'a> {
         &mut self,
         root: &HtmlItem,
         name: &str,
-        type_only: bool,
-    ) -> Result<CollectedCandidates, String> {
-        let mut pending = vec![(root.clone(), if type_only { 1 } else { 1 | 2 | 4 }, 0)];
+        namespaces: u8,
+    ) -> Result<CollectedCandidates, LookupError> {
+        let mut pending = vec![(root.clone(), namespaces, 0)];
         let mut visited: HashMap<(PathBuf, u8), u8> = HashMap::new();
         let mut candidates: HashMap<HtmlItem, u8> = HashMap::new();
         let mut external_candidates: HashMap<ExternalTarget, u8> = HashMap::new();
         let mut matched_namespaces = 0;
         let mut uncertain_match = false;
         let mut incomplete_namespaces = 0;
-        let mut unavailable = None;
+        let mut unavailable: Option<LookupError> = None;
         let mut unavailable_namespaces = 0;
         let mut unlinked_named = false;
         let mut omitted_glob = 0;
@@ -425,9 +551,9 @@ impl<'a> HtmlLookup<'a> {
             unlinked_named |= missing_link;
             omitted_glob |= omitted_source_glob;
             if !missing_link && missing & namespaces != 0 {
-                return Err(format!(
+                return Err(LookupError::Other(format!(
                     "binding '{name}' has no available rustdoc HTML page; cannot establish a glob match"
-                ));
+                )));
             }
             for (item, binding_namespaces) in explicit {
                 let active = binding_namespaces & namespaces;
@@ -452,13 +578,12 @@ impl<'a> HtmlLookup<'a> {
             for href in globs {
                 let target = href.map_or_else(
                     || {
-                        Err(format!(
+                        Err(LookupError::Other(format!(
                             "rustdoc glob re-export has no link; cannot establish binding '{name}'"
-                        ))
+                        )))
                     },
                     |href| {
-                        local_link(
-                            self.docs,
+                        self.resolve_local_link(
                             item.page.parent().expect("page has a parent"),
                             &href,
                         )
@@ -476,13 +601,13 @@ impl<'a> HtmlLookup<'a> {
             }
         }
         let unavailable = if unlinked_named {
-            Some(format!(
+            Some(LookupError::Other(format!(
                 "rustdoc re-export for '{name}' has no link; no available rustdoc HTML page for that binding"
-            ))
+            )))
         } else if omitted_glob & matched_namespaces != 0 {
-            Some(format!(
+            Some(LookupError::Other(format!(
                 "cannot establish a unique binding for '{name}': a glob omitted from rustdoc may also supply it"
-            ))
+            )))
         } else {
             unavailable.filter(|_| {
                 (candidates.is_empty() && external_candidates.is_empty())
@@ -503,7 +628,7 @@ impl<'a> HtmlLookup<'a> {
         name: &str,
         namespaces: u8,
         through_glob: bool,
-    ) -> Result<Bindings, String> {
+    ) -> Result<Bindings, LookupError> {
         let docs = self.docs;
         let type_only = namespaces == 1;
         let page = self.page(&item.page)?;
@@ -523,10 +648,13 @@ impl<'a> HtmlLookup<'a> {
                 ));
             }
         } else {
-            let module = directory.join(name).join("index.html");
-            if module.is_file()
+            if namespaces & 1 != 0
                 && let Some(&count) = page.links.get(&format!("{name}/index.html"))
             {
+                let module = directory.join(name).join("index.html");
+                if !module.is_file() {
+                    return Err(LookupError::MissingCachedPage(module));
+                }
                 repeated_row |= count > 1;
                 candidates.push((HtmlItem::new(module), None));
             }
@@ -545,14 +673,20 @@ impl<'a> HtmlLookup<'a> {
                 "derive",
                 "primitive",
             ] {
-                if type_only && !type_kind(kind) {
+                let kind_ns = if kind == "struct" {
+                    1 | 2
+                } else {
+                    kind_namespace(kind)
+                };
+                if kind_ns & namespaces == 0 {
                     continue;
                 }
                 let file = format!("{kind}.{name}.html");
-                let candidate = directory.join(&file);
-                if candidate.is_file()
-                    && let Some(&count) = page.links.get(&file)
-                {
+                if let Some(&count) = page.links.get(&file) {
+                    let candidate = directory.join(&file);
+                    if !candidate.is_file() {
+                        return Err(LookupError::MissingCachedPage(candidate));
+                    }
                     repeated_row |= count > 1;
                     candidates.push((HtmlItem::new(candidate), None));
                 }
@@ -576,38 +710,41 @@ impl<'a> HtmlLookup<'a> {
                 }
                 if let Some(href) = href {
                     let kind = page_kind(Path::new(href.split('#').next().unwrap_or(href)));
-                    if type_only && kind.is_some_and(|kind| !type_kind(kind)) {
-                        continue;
+                    if let Some(kind) = kind {
+                        let kind_ns = if kind == "struct" {
+                            1 | 2
+                        } else {
+                            kind_namespace(kind)
+                        };
+                        if kind_ns & namespaces == 0 {
+                            continue;
+                        }
                     }
                     if !is_external_url(href) {
-                        candidates.push((local_link(docs, directory, href)?, Some(label.clone())));
+                        candidates.push((
+                            self.resolve_local_link(directory, href)?,
+                            Some(label.clone()),
+                        ));
                         continue;
                     }
-                    if let Some(target) =
-                        self.resolve_external_reexport(item, directory, &page, code, namespaces)
+                    if let Some((target, ext_ns)) =
+                        self.resolve_external_reexport(directory, name, code, namespaces)
                     {
-                        let ext_ns = if target.path.is_empty() {
-                            1
-                        } else {
-                            namespaces
-                        };
-                        if !type_only || ext_ns & 1 != 0 {
+                        if ext_ns & namespaces != 0 {
                             external_bindings.push((target, ext_ns & namespaces));
                         }
                         continue;
                     }
-                    candidates.push((local_link(docs, directory, href)?, Some(label.clone())));
+                    candidates.push((
+                        self.resolve_local_link(directory, href)?,
+                        Some(label.clone()),
+                    ));
                     continue;
                 }
-                if let Some(target) =
-                    self.resolve_external_reexport(item, directory, &page, code, namespaces)
+                if let Some((target, ext_ns)) =
+                    self.resolve_external_reexport(directory, name, code, namespaces)
                 {
-                    let ext_ns = if target.path.is_empty() {
-                        1
-                    } else {
-                        namespaces
-                    };
-                    if !type_only || ext_ns & 1 != 0 {
+                    if ext_ns & namespaces != 0 {
                         external_bindings.push((target, ext_ns & namespaces));
                     }
                 } else {
@@ -651,31 +788,32 @@ impl<'a> HtmlLookup<'a> {
                     );
                     if !matches!(parent, Some(SourcePath::Local(path)) if path.last().map(String::as_str) == enum_name)
                     {
-                        return Err(format!(
+                        return Err(LookupError::Other(format!(
                             "item '{name}' has no rustdoc HTML page for child traversal"
-                        ));
+                        )));
                     }
                 }
             }
-            if !type_only || candidate.kind().is_some_and(type_kind) {
-                let mut namespaces = if matches!(candidate.kind(), Some("struct" | "variant")) {
-                    let decl = self.item_decl(&candidate.page)?;
-                    item_namespaces(&candidate, decl.as_deref().unwrap_or_default())?
-                } else {
-                    item_namespaces(&candidate, "")?
-                };
-                if candidate.kind() == Some("struct")
-                    && let Some(source) = source_struct_namespaces(
-                        docs,
-                        &self.source_context,
-                        directory.strip_prefix(docs).expect("page is inside docs"),
-                        name,
-                    )
-                {
-                    namespaces = source;
-                }
+            let mut item_ns = if matches!(candidate.kind(), Some("struct" | "variant")) {
+                let decl = self.item_decl(&candidate.page)?;
+                item_namespaces(&candidate, decl.as_deref().unwrap_or_default())?
+            } else {
+                item_namespaces(&candidate, "")?
+            };
+            if candidate.kind() == Some("struct")
+                && let Some(source) = source_struct_namespaces(
+                    docs,
+                    &self.source_context,
+                    directory.strip_prefix(docs).expect("page is inside docs"),
+                    name,
+                )
+            {
+                item_ns = source;
+            }
+            let active_ns = item_ns & namespaces;
+            if active_ns != 0 {
                 ordinary_bindings += usize::from(label.is_none());
-                bindings.push((candidate, namespaces));
+                bindings.push((candidate, active_ns));
             }
         }
         let follows_globs = through_glob || !globs.is_empty();
@@ -743,25 +881,38 @@ impl<'a> HtmlLookup<'a> {
                 }
                 // Rustdoc may collapse two definitions onto one filename or
                 // omit the inlined row altogether, depending on import order.
+                // Compare glob origins per namespace so disjoint type/value
+                // definitions remain valid while same-namespace conflicts fail.
                 let remaining = relevant & !source.shadowed;
-                if source.glob_count > 1
-                    && remaining != 0
-                    && let Some(origins) = source_glob_bindings(
-                        docs,
-                        &self.source_context,
-                        &module,
-                        &module,
-                        name,
-                        remaining,
-                        &mut HashSet::new(),
-                    )
-                {
-                    if origins.len() > 1 {
-                        return Err(format!(
-                            "ambiguous rustdoc HTML matches for '{name}' from distinct glob definitions"
-                        ));
+                if source.glob_count > 1 && remaining != 0 {
+                    let mut all_resolved_unique = true;
+                    let mut any_resolved = false;
+                    for ns in [1u8, 2, 4] {
+                        if remaining & ns == 0 {
+                            continue;
+                        }
+                        if let Some(origins) = source_glob_bindings(
+                            docs,
+                            &self.source_context,
+                            &module,
+                            &module,
+                            name,
+                            ns,
+                            &mut HashSet::new(),
+                        ) {
+                            if origins.len() > 1 {
+                                return Err(LookupError::Other(format!(
+                                    "ambiguous rustdoc HTML matches for '{name}' from distinct glob definitions"
+                                )));
+                            }
+                            if origins.len() == 1 {
+                                any_resolved = true;
+                            }
+                        } else {
+                            all_resolved_unique = false;
+                        }
                     }
-                    if origins.len() == 1 && inline_glob != 0 {
+                    if all_resolved_unique && any_resolved && inline_glob != 0 {
                         repeated_row = false;
                     }
                 }
@@ -778,9 +929,9 @@ impl<'a> HtmlLookup<'a> {
             }
         }
         if repeated_row {
-            return Err(format!(
+            return Err(LookupError::Other(format!(
                 "ambiguous rustdoc HTML matches for '{name}': multiple definitions share a page"
-            ));
+            )));
         }
         Ok(Bindings {
             explicit: bindings,
@@ -795,75 +946,190 @@ impl<'a> HtmlLookup<'a> {
         })
     }
 
+    fn lookup_external_unit(&self, parent: &UnitKey, crate_name: &str) -> Option<UnitKey> {
+        let mut matches = self
+            .external_crates
+            .iter()
+            .filter(|dep| dep.parent == *parent && dep.name == crate_name)
+            .map(|dep| &dep.unit);
+        let first = matches.next()?;
+        if matches.any(|other| other != first) {
+            return None;
+        }
+        Some(first.clone())
+    }
+
+    fn remap_root_extern_crate(
+        &self,
+        relative: &Path,
+        mut segments: Vec<String>,
+    ) -> Option<Option<Vec<String>>> {
+        let root_name = relative.iter().next()?.to_str()?;
+        let Some((_, root_items)) =
+            module_items(self.docs, &self.source_context, Path::new(root_name))
+        else {
+            return Some(Some(segments));
+        };
+        let mut crates = root_items.items().iter().filter_map(|item| match item {
+            syn::Item::ExternCrate(ec)
+                if identifier_key(
+                    &ec.rename
+                        .as_ref()
+                        .map_or(&ec.ident, |(_, ident)| ident)
+                        .to_string(),
+                ) == segments[0] =>
+            {
+                Some(ec)
+            }
+            _ => None,
+        });
+        let Some(external) = crates.next() else {
+            return Some(Some(segments));
+        };
+        if crates.next().is_some()
+            || !plain_attributes(&external.attrs)
+            || self.source_context.enabled(&external.attrs) != Some(true)
+        {
+            return None;
+        }
+        if external.ident == "self" {
+            return Some(None);
+        }
+        segments[0] = identifier_key(&external.ident.to_string()).into_owned();
+        Some(Some(segments))
+    }
+
+    fn external_reexport_namespaces(
+        &self,
+        relative: &Path,
+        name: &str,
+        target_unit: &UnitKey,
+        target_path: &[String],
+        requested: u8,
+    ) -> u8 {
+        if target_path.is_empty() {
+            return requested & 1;
+        }
+        let Some((module, module_items)) = module_items(self.docs, &self.source_context, relative)
+        else {
+            return requested;
+        };
+        let Some(parent_unit) = self.source_context.unit.as_ref() else {
+            return requested;
+        };
+        let mut found_mask = 0u8;
+        let mut found_any = false;
+        for ast_item in module_items.items() {
+            let syn::Item::Use(use_item) = ast_item else {
+                continue;
+            };
+            if !documented(&use_item.vis, &use_item.attrs)
+                || !plain_attributes(&use_item.attrs)
+                || self.source_context.enabled(&use_item.attrs) != Some(true)
+            {
+                continue;
+            }
+            let mut targets = Vec::new();
+            reexport_targets(&use_item.tree, &mut Vec::new(), name, &mut targets);
+            for (kind, src_path) in targets {
+                if kind == ImportKind::Glob {
+                    continue;
+                }
+                let allowed = kind.namespaces() & requested;
+                if allowed == 0 {
+                    continue;
+                }
+                let mut matched_bits = 0u8;
+                for ns in [1u8, 2, 4] {
+                    if allowed & ns == 0 {
+                        continue;
+                    }
+                    let resolved = if use_item.leading_colon.is_some()
+                        && !self.source_context.edition_2015
+                        && !matches!(
+                            src_path.first().map(String::as_str),
+                            Some("crate" | "self" | "super")
+                        ) {
+                        self.remap_root_extern_crate(relative, src_path.clone())
+                            .flatten()
+                            .map(SourcePath::External)
+                    } else {
+                        resolve_source_path(
+                            self.docs,
+                            &self.source_context,
+                            &module,
+                            use_item.leading_colon.is_some(),
+                            src_path.clone(),
+                            ns,
+                            &mut HashSet::new(),
+                        )
+                    };
+                    if let Some(SourcePath::External(ext)) = resolved
+                        && let Some((crate_name, tail)) = ext.split_first()
+                        && tail == target_path
+                        && self.lookup_external_unit(parent_unit, crate_name).as_ref()
+                            == Some(target_unit)
+                    {
+                        matched_bits |= ns;
+                    }
+                }
+                if matched_bits != 0 {
+                    found_any = true;
+                    found_mask |= matched_bits;
+                }
+            }
+        }
+        if found_any { found_mask } else { requested }
+    }
+
     fn resolve_external_reexport(
         &self,
-        item: &HtmlItem,
         directory: &Path,
-        page: &ParsedPage,
+        name: &str,
         code: &str,
         namespaces: u8,
-    ) -> Option<ExternalTarget> {
+    ) -> Option<(ExternalTarget, u8)> {
         let (leading_colon, mut segments, is_extern_crate) = parse_reexport_code(code)?;
         let parent_unit = self.source_context.unit.as_ref()?;
-        if !leading_colon && !is_extern_crate {
-            if page
-                .links
-                .contains_key(&format!("{}/index.html", segments[0]))
-            {
-                return None;
-            }
-            let relative = directory.strip_prefix(self.docs).ok()?;
+        let relative = directory.strip_prefix(self.docs).ok()?;
+        let qualified_local = matches!(segments[0].as_str(), "crate" | "self" | "super");
+        if is_extern_crate {
+            let unit = self.lookup_external_unit(parent_unit, &segments[0])?;
+            return Some((
+                ExternalTarget {
+                    unit,
+                    path: Vec::new(),
+                },
+                namespaces & 1,
+            ));
+        }
+        if leading_colon && !self.source_context.edition_2015 && !qualified_local {
+            segments = self.remap_root_extern_crate(relative, segments)??;
+        } else {
             match resolve_source_path(
                 self.docs,
                 &self.source_context,
                 relative,
-                false,
-                segments.clone(),
+                leading_colon,
+                segments,
                 namespaces,
                 &mut HashSet::new(),
             ) {
-                Some(SourcePath::Local(_)) => return None,
                 Some(SourcePath::External(external)) => segments = external,
-                None => {
-                    if let Some((_, module_items)) =
-                        module_items(self.docs, &self.source_context, relative)
-                        && module_items.items().iter().any(|item| {
-                            !matches!(item, syn::Item::ExternCrate(_))
-                                && declaration_binding(item).is_some_and(|(ident, _, _)| {
-                                    identifier_key(&ident.to_string()) == segments[0]
-                                })
-                        })
-                    {
-                        return None;
-                    }
-                }
+                Some(SourcePath::Local(_)) | None => return None,
             }
         }
         let crate_name = segments.first()?;
-        let lookup_unit = |unit: &UnitKey| -> Option<UnitKey> {
-            let mut matches = self
-                .external_crates
-                .iter()
-                .filter(|dep| dep.parent == *unit && dep.name == *crate_name)
-                .map(|dep| &dep.unit);
-            let first = matches.next()?;
-            if matches.any(|other| other != first) {
-                return None;
-            }
-            Some(first.clone())
-        };
-        let unit = lookup_unit(parent_unit).or_else(|| {
-            let ItemIdentity::External { package, .. } =
-                declared_reexport(self.docs, self.external_crates, &self.source_context, item)?
-            else {
-                return None;
-            };
-            lookup_unit(&(package, parent_unit.1))
-        })?;
-        Some(ExternalTarget {
-            unit,
-            path: segments[1..].to_vec(),
-        })
+        let unit = self.lookup_external_unit(parent_unit, crate_name)?;
+        let tail = &segments[1..];
+        let ext_ns = self.external_reexport_namespaces(relative, name, &unit, tail, namespaces);
+        Some((
+            ExternalTarget {
+                unit,
+                path: tail.to_vec(),
+            },
+            ext_ns,
+        ))
     }
 }
 
@@ -915,8 +1181,13 @@ mod tests {
             let context = SourceContext::default();
             let mut lookup = HtmlLookup::new(docs, &[], &context);
             let error = lookup
-                .candidates(&HtmlItem::new(crate_dir.join("index.html")), "Item", false)
-                .unwrap_err();
+                .candidates(
+                    &HtmlItem::new(crate_dir.join("index.html")),
+                    "Item",
+                    1 | 2 | 4,
+                )
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(message), "{error}");
         }
     }
@@ -1030,7 +1301,7 @@ mod tests {
             let root = HtmlItem::new(crate_dir.join("index.html"));
             let context = SourceContext::default();
             let mut lookup = HtmlLookup::new(docs, &[], &context);
-            let result = lookup.candidates(&root, "Item", false).unwrap();
+            let result = lookup.candidates(&root, "Item", 1 | 2 | 4).unwrap();
             assert_eq!(
                 result,
                 CandidateSet {
@@ -1041,17 +1312,17 @@ mod tests {
             assert_eq!(lookup.expansions, 2 * levels + 2);
             let parsed = lookup.source_context.cache.borrow().pages.len();
             assert_eq!(parsed, 2 * levels + 2);
-            assert_eq!(lookup.candidates(&root, "Item", false).unwrap(), result);
+            assert_eq!(lookup.candidates(&root, "Item", 1 | 2 | 4).unwrap(), result);
             assert_eq!(lookup.expansions, 2 * levels + 2);
             assert_eq!(
-                lookup.candidates(&root, "Item", true).unwrap(),
+                lookup.candidates(&root, "Item", 1).unwrap(),
                 CandidateSet {
                     local: vec![(HtmlItem::new(definition), 1)],
                     external: Vec::new(),
                 }
             );
             assert_eq!(lookup.expansions, 2 * (2 * levels + 2));
-            let missing = lookup.candidates(&root, "Missing", false).unwrap();
+            let missing = lookup.candidates(&root, "Missing", 1 | 2 | 4).unwrap();
             assert!(missing.local.is_empty() && missing.external.is_empty());
             assert_eq!(lookup.expansions, 3 * (2 * levels + 2));
             assert_eq!(lookup.source_context.cache.borrow().pages.len(), parsed);
@@ -1059,8 +1330,9 @@ mod tests {
             let mut lookup = HtmlLookup::new(docs, &[], &context);
             assert!(
                 lookup
-                    .candidates(&root, "Item", false)
+                    .candidates(&root, "Item", 1 | 2 | 4)
                     .unwrap_err()
+                    .to_string()
                     .contains("source bindings are incomplete")
             );
             assert_eq!(
@@ -1068,7 +1340,7 @@ mod tests {
                     .candidates(
                         &HtmlItem::new(crate_dir.join("leaf/index.html")),
                         "Item",
-                        false
+                        1 | 2 | 4,
                     )
                     .unwrap(),
                 result

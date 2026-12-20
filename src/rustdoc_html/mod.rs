@@ -6,6 +6,7 @@ mod source;
 mod syntax;
 
 pub(crate) use generate::{generate, git_location, workspace_manifest_settings};
+pub(crate) use lookup::LookupError;
 
 use crate::cargo_graph::UnitKey;
 use std::collections::HashSet;
@@ -163,6 +164,39 @@ pub(super) fn local_link(docs: &Path, directory: &Path, href: &str) -> Result<Ht
         page: path,
         fragment,
     })
+}
+
+pub(super) fn missing_local_page(docs: &Path, directory: &Path, href: &str) -> Option<PathBuf> {
+    if is_external_url(href) {
+        return None;
+    }
+    let path = href.split_once('#').map_or(href, |(path, _)| path);
+    let joined = normalize_lexically(&directory.join(path));
+    let docs_normalized = normalize_lexically(docs);
+    if !joined.starts_with(&docs_normalized) {
+        return None;
+    }
+    match fs::metadata(&joined) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(joined),
+        _ => None,
+    }
+}
+
+pub(super) fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 pub(super) fn read_html(page: &Path) -> Result<String, String> {

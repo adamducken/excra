@@ -363,6 +363,7 @@ fn modeled_cfg(name: &str) -> bool {
     matches!(
         name,
         "doc"
+            | "test"
             | "unix"
             | "windows"
             | "feature"

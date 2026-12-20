@@ -295,7 +295,7 @@ pub(super) fn parse_reexport_code(code: &str) -> Option<(bool, Vec<String>, bool
                     syn::UseTree::Glob(_) | syn::UseTree::Group(_) => return None,
                 }
             }
-            if segments.is_empty() || matches!(segments[0].as_str(), "crate" | "self" | "super") {
+            if segments.is_empty() {
                 return None;
             }
             Some((item_use.leading_colon.is_some(), segments, false))

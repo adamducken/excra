@@ -10,7 +10,7 @@ use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, Package
 use cli::{Consumer, FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, MetadataIndex, ResolvedDependency, package_spec, select_package};
 use sections::{Section, SectionFilter};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -301,7 +301,8 @@ fn run() -> Result<(), String> {
         unit: cargo_graph::UnitKey,
         path: Vec<String>,
         self_parent: bool,
-        ancestors: Vec<(cargo_graph::UnitKey, Vec<String>)>,
+        namespaces: u8,
+        ancestors: Vec<(cargo_graph::UnitKey, Vec<String>, u8)>,
     }
 
     const MAX_EXTERNAL_HOPS: usize = 16;
@@ -318,7 +319,8 @@ fn run() -> Result<(), String> {
         }
         let mut results: Vec<Vec<ResolvedPage>> = (0..group.len()).map(|_| Vec::new()).collect();
         let mut pending = Vec::with_capacity(group.len());
-        let mut dispatched = HashSet::new();
+        let mut dispatched: HashMap<(usize, cargo_graph::UnitKey, Vec<String>, bool), u8> =
+            HashMap::new();
         for (query_index, (_, import, _, unit)) in group.iter().enumerate() {
             let path = import
                 .segments
@@ -326,12 +328,17 @@ fn run() -> Result<(), String> {
                 .cloned()
                 .chain(import.item.iter().cloned())
                 .collect::<Vec<_>>();
-            dispatched.insert((query_index, unit.clone(), path.clone(), import.self_parent));
+            let namespaces = if import.self_parent { 1 } else { 1 | 2 | 4 };
+            dispatched.insert(
+                (query_index, unit.clone(), path.clone(), import.self_parent),
+                namespaces,
+            );
             pending.push(PendingLookup {
                 query_index,
                 unit: unit.clone(),
                 path,
                 self_parent: import.self_parent,
+                namespaces,
                 ancestors: Vec::new(),
             });
         }
@@ -352,7 +359,7 @@ fn run() -> Result<(), String> {
                 let target_lib = resolver::library_target(package)?;
                 let host_context = unit.1;
                 let crate_name = target_lib.name.replace('-', "_");
-                let docs = rustdoc_html::generate(
+                let mut docs = rustdoc_html::generate(
                     &session,
                     &metadata,
                     &index,
@@ -361,59 +368,111 @@ fn run() -> Result<(), String> {
                     &feature_graph,
                     host_context,
                 )?;
-                // Keep only one crate lock at a time, through every page conversion and read.
-                if args.all_markdown {
-                    docs.convert_all(&crate_name)?;
-                }
-                let mut lookup = docs.lookup();
-                let mut resolved_local = Vec::with_capacity(batch.len());
-                let mut pages = Vec::with_capacity(batch.len());
-                for item in batch {
-                    let display_path = group[item.query_index].1.full_path();
-                    let outcome = lookup.find_target(
-                        &crate_name,
-                        &item.path,
-                        item.self_parent,
-                        &display_path,
-                    )?;
-                    for (page, _) in &outcome.pages {
-                        pages.push(page.clone());
-                    }
-                    if !outcome.pages.is_empty() {
-                        resolved_local.push((item.query_index, outcome.pages));
-                    }
-                    if !outcome.external.is_empty() {
-                        let mut next_ancestors = item.ancestors;
-                        next_ancestors.push((unit.clone(), item.path));
-                        if next_ancestors.len() > MAX_EXTERNAL_HOPS {
-                            return Err(format!(
-                                "too many external re-export hops for item '{display_path}'"
-                            ));
+                // Keep only one crate lock at a time, through repair, page conversion, and read.
+                let mut repaired = false;
+                let (resolved_local, pages, batch_external) = loop {
+                    let mut lookup = docs.lookup();
+                    let mut resolved_local = Vec::with_capacity(batch.len());
+                    let mut pages = Vec::with_capacity(batch.len());
+                    let mut batch_external = Vec::new();
+                    let mut missing_cached = None;
+                    for item in &batch {
+                        let display_path = group[item.query_index].1.full_path();
+                        let outcome = match lookup.find_target(
+                            &crate_name,
+                            &item.path,
+                            item.self_parent,
+                            item.namespaces,
+                            &display_path,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(rustdoc_html::LookupError::MissingCachedPage(path)) => {
+                                missing_cached = Some(path);
+                                break;
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        };
+                        for (page, _) in &outcome.pages {
+                            pages.push(page.clone());
                         }
-                        for ext in outcome.external {
-                            if next_ancestors.iter().any(|(prev_unit, prev_path)| {
-                                *prev_unit == ext.unit && *prev_path == ext.path
-                            }) {
+                        if !outcome.pages.is_empty() {
+                            resolved_local.push((item.query_index, outcome.pages));
+                        }
+                        if !outcome.external.is_empty() {
+                            let mut next_ancestors = item.ancestors.clone();
+                            next_ancestors.push((unit.clone(), item.path.clone(), item.namespaces));
+                            if next_ancestors.len() > MAX_EXTERNAL_HOPS {
                                 return Err(format!(
-                                    "cycle in external rustdoc re-exports for item '{display_path}'"
+                                    "too many external re-export hops for item '{display_path}'"
                                 ));
                             }
-                            if dispatched.insert((
-                                item.query_index,
-                                ext.unit.clone(),
-                                ext.path.clone(),
-                                ext.self_parent,
-                            )) {
-                                pending.push(PendingLookup {
-                                    query_index: item.query_index,
-                                    unit: ext.unit,
-                                    path: ext.path,
-                                    self_parent: ext.self_parent,
-                                    ancestors: next_ancestors.clone(),
-                                });
+                            for ext in outcome.external {
+                                if next_ancestors
+                                    .iter()
+                                    .any(|(prev_unit, prev_path, prev_ns)| {
+                                        *prev_unit == ext.unit
+                                            && *prev_path == ext.path
+                                            && (prev_ns & ext.namespaces) != 0
+                                    })
+                                {
+                                    return Err(format!(
+                                        "cycle in external rustdoc re-exports for item '{display_path}'"
+                                    ));
+                                }
+                                batch_external.push((
+                                    item.query_index,
+                                    ext,
+                                    next_ancestors.clone(),
+                                ));
                             }
                         }
                     }
+                    if let Some(path) = missing_cached {
+                        drop(lookup);
+                        if !repaired {
+                            repaired = true;
+                            docs.regenerate(&crate_name)?;
+                            continue;
+                        }
+                        return Err(format!(
+                            "cached rustdoc HTML page {} is unavailable (missing from documentation cache after regeneration)",
+                            path.display()
+                        ));
+                    }
+                    break (resolved_local, pages, batch_external);
+                };
+                for (query_index, ext, next_ancestors) in batch_external {
+                    let key = (
+                        query_index,
+                        ext.unit.clone(),
+                        ext.path.clone(),
+                        ext.self_parent,
+                    );
+                    let seen_ns = dispatched.entry(key).or_insert(0);
+                    let new_ns = ext.namespaces & !*seen_ns;
+                    if new_ns != 0 {
+                        *seen_ns |= new_ns;
+                        if let Some(existing) = pending.iter_mut().find(|queued| {
+                            queued.query_index == query_index
+                                && queued.unit == ext.unit
+                                && queued.path == ext.path
+                                && queued.self_parent == ext.self_parent
+                        }) {
+                            existing.namespaces |= new_ns;
+                        } else {
+                            pending.push(PendingLookup {
+                                query_index,
+                                unit: ext.unit,
+                                path: ext.path,
+                                self_parent: ext.self_parent,
+                                namespaces: new_ns,
+                                ancestors: next_ancestors,
+                            });
+                        }
+                    }
+                }
+                if args.all_markdown {
+                    docs.convert_all(&crate_name)?;
                 }
                 let markdown_contents = docs.ensure_markdown_pages(&pages, &args.section_filter)?;
                 for (query_index, found) in resolved_local {
