@@ -456,11 +456,11 @@ fn markdown_members_from_html(
     let is_trait_page = page_kind(page) == Some("trait");
     let visitor = Arc::new(Mutex::new(CodeLinks {
         skip_ui: true,
-        page_filter: Some(PageFilter::Members(MemberRenderState::new(
+        page_filter: Some(PageFilter::Members(Box::new(MemberRenderState::new(
             is_trait_page,
             signatures_only,
             plan,
-        ))),
+        )))),
         ..Default::default()
     }));
     let visitor_handle: Arc<Mutex<dyn HtmlVisitor>> =
@@ -478,12 +478,16 @@ fn markdown_members_from_html(
         .map_err(|error| format!("cannot convert {}: {error}", page.display()))?
         .content
         .ok_or_else(|| format!("no Markdown returned for {}", page.display()))?;
+    let Some(PageFilter::Members(state)) = visitor.lock().unwrap().page_filter.take() else {
+        unreachable!("member render state is present");
+    };
     let trimmed_end = content.trim_end();
     if trimmed_end.is_empty() {
         return Err(format!("empty Markdown returned for {}", page.display()));
     }
     content.truncate(trimmed_end.len());
     content.push('\n');
+    append_type_identities(&mut content, &state.type_identities);
     Ok(MemberMarkdown {
         content,
         included_sections,
@@ -1129,6 +1133,12 @@ impl HtmlVisitor for MemberScanState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TypeIdentity {
+    text: String,
+    title: String,
+}
+
 #[derive(Debug)]
 struct MemberRenderState {
     is_trait_page: bool,
@@ -1137,6 +1147,13 @@ struct MemberRenderState {
     cursor: MemberDomCursor,
     in_declaration: bool,
     in_trait_decl_depth: Option<usize>,
+    docblock_depth: Option<usize>,
+    signature_header_depth: Option<usize>,
+    trait_decl_raw: String,
+    trait_decl_link_start: Option<usize>,
+    trait_decl_links: Vec<(usize, TypeIdentity)>,
+    type_identities: Vec<TypeIdentity>,
+    seen_identities: HashSet<TypeIdentity>,
 }
 
 impl MemberRenderState {
@@ -1148,6 +1165,86 @@ impl MemberRenderState {
             cursor: MemberDomCursor::default(),
             in_declaration: false,
             in_trait_decl_depth: None,
+            docblock_depth: None,
+            signature_header_depth: None,
+            trait_decl_raw: String::new(),
+            trait_decl_link_start: None,
+            trait_decl_links: Vec::new(),
+            type_identities: Vec::new(),
+            seen_identities: HashSet::new(),
+        }
+    }
+
+    fn note_link_start(&mut self) {
+        if self.in_trait_decl_depth.is_some() {
+            self.trait_decl_link_start = Some(self.trait_decl_raw.len());
+        }
+    }
+
+    fn record_trait_decl_text(&mut self, text: &str) {
+        if self.in_trait_decl_depth.is_some() {
+            self.trait_decl_raw.push_str(text);
+        }
+    }
+
+    fn push_type_identity(&mut self, identity: TypeIdentity) {
+        if self.seen_identities.insert(identity.clone()) {
+            self.type_identities.push(identity);
+        }
+    }
+
+    fn record_link(
+        &mut self,
+        ctx: &NodeContext<'_>,
+        href: &str,
+        rendered: &str,
+        title: Option<&str>,
+    ) {
+        let Some(title) = title.map(str::trim).filter(|value| !value.is_empty()) else {
+            self.trait_decl_link_start = None;
+            return;
+        };
+        let display = rendered.trim();
+        if display.is_empty() {
+            self.trait_decl_link_start = None;
+            return;
+        }
+        let is_self_fn_anchor = href.starts_with('#')
+            && ctx
+                .attributes()
+                .get("class")
+                .is_some_and(|classes| classes.split_whitespace().any(|class| class == "fn"));
+        if is_self_fn_anchor {
+            self.trait_decl_link_start = None;
+            return;
+        }
+        let identity = TypeIdentity {
+            text: display.to_string(),
+            title: title.to_string(),
+        };
+        if self.in_trait_decl_depth.is_some() {
+            let offset = self
+                .trait_decl_link_start
+                .take()
+                .unwrap_or(self.trait_decl_raw.len());
+            self.trait_decl_links.push((offset, identity));
+        } else if self.signature_header_depth.is_some() {
+            self.push_type_identity(identity);
+        }
+    }
+
+    fn commit_trait_decl_links(&mut self) {
+        if self.trait_decl_links.is_empty() && self.trait_decl_raw.is_empty() {
+            return;
+        }
+        let header_end = strip_trait_body(&self.trait_decl_raw).len();
+        let pending = std::mem::take(&mut self.trait_decl_links);
+        self.trait_decl_raw.clear();
+        self.trait_decl_link_start = None;
+        for (offset, identity) in pending {
+            if offset < header_end {
+                self.push_type_identity(identity);
+            }
         }
     }
 
@@ -1167,7 +1264,10 @@ impl MemberRenderState {
         };
 
         if ctx.depth == content_depth + 1 {
+            self.commit_trait_decl_links();
             self.in_trait_decl_depth = None;
+            self.docblock_depth = None;
+            self.signature_header_depth = None;
             self.cursor.reset_top_level();
 
             if ctx.tag_name == "div" && has_class("main-heading") {
@@ -1273,27 +1373,86 @@ impl MemberRenderState {
             return VisitResult::Skip;
         }
 
-        if self.signatures_only && ctx.tag_name == "div" && has_class("docblock") {
-            return VisitResult::Skip;
+        if ctx.tag_name == "div" && has_class("docblock") {
+            if self.signatures_only {
+                return VisitResult::Skip;
+            }
+            if self.docblock_depth.is_none() {
+                self.docblock_depth = Some(ctx.depth);
+            }
+            return VisitResult::Continue;
+        }
+        if self.docblock_depth.is_none()
+            && self.signature_header_depth.is_none()
+            && has_class("code-header")
+            && ((ctx.tag_name == "h3"
+                && self
+                    .cursor
+                    .impl_block
+                    .as_ref()
+                    .is_some_and(|block| block.items_depth.is_none()))
+                || (ctx.tag_name == "h4" && self.cursor.container.is_some()))
+        {
+            self.signature_header_depth = Some(ctx.depth);
         }
         VisitResult::Continue
     }
 
     fn visit_code_block(&mut self, code: &str) -> Option<VisitResult> {
         if self.in_trait_decl_depth.is_some() {
+            self.commit_trait_decl_links();
             return Some(VisitResult::Custom(format_trait_header(code)));
         }
         None
     }
 
     fn visit_element_end(&mut self, ctx: &NodeContext<'_>) {
+        if self.docblock_depth == Some(ctx.depth) {
+            self.docblock_depth = None;
+        }
+        if self.signature_header_depth == Some(ctx.depth) {
+            self.signature_header_depth = None;
+        }
         if self.cursor.content_depth == Some(ctx.depth) {
+            self.commit_trait_decl_links();
             self.in_declaration = false;
             self.in_trait_decl_depth = None;
+            self.docblock_depth = None;
+            self.signature_header_depth = None;
         } else if self.in_trait_decl_depth == Some(ctx.depth) {
+            self.commit_trait_decl_links();
             self.in_trait_decl_depth = None;
         }
         self.cursor.exit(ctx.depth);
+    }
+}
+
+fn inline_code_span(text: &str) -> String {
+    let delimiter = "`".repeat(
+        text.split(|character| character != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    );
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{delimiter} {text} {delimiter}")
+    } else {
+        format!("{delimiter}{text}{delimiter}")
+    }
+}
+
+fn append_type_identities(content: &mut String, identities: &[TypeIdentity]) {
+    if identities.is_empty() {
+        return;
+    }
+    content.push_str("\n## Referenced Types (rustdoc identities)\n\n");
+    for identity in identities {
+        content.push_str("- ");
+        content.push_str(&inline_code_span(&identity.text));
+        content.push_str(" -> ");
+        content.push_str(&inline_code_span(&identity.title));
+        content.push('\n');
     }
 }
 
@@ -1431,7 +1590,7 @@ fn strip_trait_body(code: &str) -> &str {
 #[derive(Debug)]
 enum PageFilter {
     Sections(SectionFilterState),
-    Members(MemberRenderState),
+    Members(Box<MemberRenderState>),
 }
 
 // Rustdoc links type names inside signatures. Keep their text inside code.
@@ -1531,6 +1690,9 @@ impl HtmlVisitor for CodeLinks {
             if ctx.attributes().contains_key("data-notable-ty") {
                 return VisitResult::Skip;
             }
+            if let Some(PageFilter::Members(state)) = &mut self.page_filter {
+                state.note_link_start();
+            }
             self.link_text = Some(String::new());
         }
         VisitResult::Continue
@@ -1539,6 +1701,9 @@ impl HtmlVisitor for CodeLinks {
     fn visit_text(&mut self, _: &NodeContext<'_>, text: &str) -> VisitResult {
         if let Some(link_text) = &mut self.link_text {
             link_text.push_str(text);
+        }
+        if let Some(PageFilter::Members(state)) = &mut self.page_filter {
+            state.record_trait_decl_text(text);
         }
         VisitResult::Continue
     }
@@ -1554,6 +1719,9 @@ impl HtmlVisitor for CodeLinks {
     fn visit_element_end(&mut self, ctx: &NodeContext<'_>, output: &str) -> VisitResult {
         if ctx.tag_name == "a" {
             self.link_text = None;
+            if let Some(PageFilter::Members(state)) = &mut self.page_filter {
+                state.trait_decl_link_start = None;
+            }
         }
         if code_node(ctx) {
             self.depth -= 1;
@@ -1579,13 +1747,17 @@ impl HtmlVisitor for CodeLinks {
 
     fn visit_link(
         &mut self,
-        _: &NodeContext<'_>,
-        _: &str,
+        ctx: &NodeContext<'_>,
+        href: &str,
         text: &str,
-        _: Option<&str>,
+        title: Option<&str>,
     ) -> VisitResult {
         if self.depth > 0 {
-            VisitResult::Custom(self.link_text.take().unwrap_or_else(|| text.into()))
+            let rendered = self.link_text.take().unwrap_or_else(|| text.into());
+            if let Some(PageFilter::Members(state)) = &mut self.page_filter {
+                state.record_link(ctx, href, &rendered, title);
+            }
+            VisitResult::Custom(rendered)
         } else {
             VisitResult::Continue
         }
@@ -2274,5 +2446,157 @@ pub struct Widget { pub count: usize }</code></pre>
         )
         .unwrap_err();
         assert!(err.contains("has no rustdoc main-content section"), "{err}");
+    }
+
+    #[test]
+    fn member_type_identities_keep_selected_signature_titles_and_exclude_noise() {
+        // 1. Struct method: SpanTrace::status + blake3-style non-importable alias + unlinked type
+        //    + docblock/badge/tooltip/same-name collision guards.
+        let struct_html = r##"<html><body><main><div class="width-limiter"><section id="main-content" class="content">
+            <div class="main-heading"><h1>Struct <span class="struct">SpanTrace</span></h1></div>
+            <pre class="rust item-decl"><code>pub struct SpanTrace { inner: <a class="struct" href="struct.DeclOnly.html" title="struct demo::DeclOnly">DeclOnly</a> }</code></pre>
+            <span class="item-info"><div class="stab deprecated">See <code><a class="struct" href="struct.BadgeOnly.html" title="struct demo::BadgeOnly">BadgeOnly</a></code></div></span>
+            <h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2>
+            <div id="implementations-list">
+                <details class="toggle implementors-toggle" open><summary><section id="impl-SpanTrace" class="impl"><h3 class="code-header">impl <a class="struct" href="struct.SpanTrace.html" title="struct tracing_error::SpanTrace">SpanTrace</a></h3><div class="docblock"><p>Impl doc <code><a class="struct" href="struct.ImplDocOnly.html" title="struct demo::ImplDocOnly">ImplDocOnly</a></code></p></div></section></summary>
+                    <div class="impl-items">
+                        <details class="toggle method-toggle" open><summary><section id="method.status" class="method"><h4 class="code-header">pub fn <a href="#method.status" class="fn" title="fn tracing_error::SpanTrace::status">status</a>(&amp;self, raw: <a class="struct" href="struct.type.html" title="struct demo::r#type">r#type</a>, ext: UnlinkedSpan) -&gt; <a class="struct" href="struct.SpanTraceStatus.html" title="struct tracing_error::SpanTraceStatus">SpanTraceStatus</a> <a href="#" class="tooltip" data-notable-ty="SpanTraceStatus">ⓘ</a></h4></section></summary>
+                            <div class="docblock"><p>See <code><a class="struct" href="struct.DocOnly.html" title="struct demo::DocOnly">DocOnly</a></code> and <a class="enum" href="enum.ProseOnly.html" title="enum demo::ProseOnly">ProseOnly</a>.</p><pre><code><a class="struct" href="struct.ExampleOnly.html" title="struct demo::ExampleOnly">ExampleOnly</a></code></pre></div>
+                        </details>
+                        <details class="toggle method-toggle" open><summary><section id="method.update_mmap_rayon" class="method"><h4 class="code-header">pub fn <a href="#method.update_mmap_rayon" class="fn">update_mmap_rayon</a>(&amp;mut self, p: impl <a class="trait" href="https://doc.rust-lang.org/std/convert/trait.AsRef.html" title="trait core::convert::AsRef">AsRef</a>&lt;<a class="struct" href="https://doc.rust-lang.org/std/path/struct.Path.html" title="struct std::path::Path">Path</a>&gt;) -&gt; <a class="type" href="https://doc.rust-lang.org/core/io/error/type.Result.html" title="type core::io::error::Result">Result</a>&lt;&amp;mut Self&gt;</h4></section></summary></details>
+                        <details class="toggle method-toggle" open><summary><section id="method.collision" class="method"><h4 class="code-header">pub fn <a href="#method.collision" class="fn">collision</a>&lt;I&gt;() where I: <a class="trait" href="trait.Iterator.html" title="trait core::iter::traits::iterator::Iterator">Iterator</a>&lt;<a class="associatedtype" href="trait.Iterator.html#associatedtype.Item" title="type core::iter::traits::iterator::Iterator::Item">Item</a> = <a class="associatedtype" href="trait.IntoIterator.html#associatedtype.Item" title="type core::iter::traits::collect::IntoIterator::Item">Item</a>&gt;, <a class="struct" href="struct.EmptyTitle.html" title="   ">EmptyTitle</a>, <a class="struct" href="struct.EmptyText.html" title="struct demo::EmptyText">   </a></h4></section></summary></details>
+                        <details class="toggle method-toggle" open><summary><section id="method.unselected" class="method"><h4 class="code-header">pub fn <a href="#method.unselected" class="fn">unselected</a>() -&gt; <a class="struct" href="struct.UnselectedOnly.html" title="struct demo::UnselectedOnly">UnselectedOnly</a></h4></section></summary></details>
+                    </div>
+                </details>
+                <details class="toggle implementors-toggle" open><summary><section id="impl-Plain" class="impl"><h3 class="code-header">impl Plain</h3></section></summary>
+                    <div class="impl-items">
+                        <section id="method.no_links" class="method"><h4 class="code-header">pub fn <a href="#method.no_links" class="fn">no_links</a>(&amp;self) -&gt; usize</h4></section>
+                    </div>
+                </details>
+            </div>
+        </section></div></main></body></html>"##;
+
+        let status = markdown_members_from_html(
+            Path::new("struct.SpanTrace.html"),
+            struct_html,
+            &["status".into()],
+            false,
+        )
+        .unwrap();
+        assert!(
+            status.content.contains(
+                "#### `pub fn status(&self, raw: r#type, ext: UnlinkedSpan) -> SpanTraceStatus`"
+            ),
+            "{}",
+            status.content
+        );
+        let (_, referenced) = status
+            .content
+            .split_once("## Referenced Types (rustdoc identities)\n\n")
+            .expect("referenced types section present");
+        assert_eq!(
+            referenced,
+            "- `SpanTrace` -> `struct tracing_error::SpanTrace`\n- `r#type` -> `struct demo::r#type`\n- `SpanTraceStatus` -> `struct tracing_error::SpanTraceStatus`\n"
+        );
+
+        // Non-importable rustdoc identity preserved verbatim (`type core::io::error::Result`).
+        let mmap = markdown_members_from_html(
+            Path::new("struct.SpanTrace.html"),
+            struct_html,
+            &["update_mmap_rayon".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            mmap.content
+                .contains("- `Result` -> `type core::io::error::Result`\n")
+                && mmap
+                    .content
+                    .contains("- `AsRef` -> `trait core::convert::AsRef`\n")
+                && mmap
+                    .content
+                    .contains("- `Path` -> `struct std::path::Path`\n"),
+            "{}",
+            mmap.content
+        );
+
+        // Same display text with two distinct titles keeps both pairs; empty text/title skipped.
+        let collision = markdown_members_from_html(
+            Path::new("struct.SpanTrace.html"),
+            struct_html,
+            &["collision".into()],
+            true,
+        )
+        .unwrap();
+        let (_, collision_refs) = collision
+            .content
+            .split_once("## Referenced Types (rustdoc identities)\n\n")
+            .expect("referenced types section present");
+        assert_eq!(
+            collision_refs,
+            "- `SpanTrace` -> `struct tracing_error::SpanTrace`\n- `Iterator` -> `trait core::iter::traits::iterator::Iterator`\n- `Item` -> `type core::iter::traits::iterator::Iterator::Item`\n- `Item` -> `type core::iter::traits::collect::IntoIterator::Item`\n"
+        );
+
+        // Zero titled links omits the Referenced Types section entirely.
+        let no_links = markdown_members_from_html(
+            Path::new("struct.SpanTrace.html"),
+            struct_html,
+            &["no_links".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            !no_links.content.contains("Referenced Types"),
+            "{}",
+            no_links.content
+        );
+
+        // 2. Trait page: header supertrait + const-generic brace + where bound are kept,
+        //    while unselected required method inside trait body `{ ... }` is NOT leaked!
+        let trait_html = r##"<html><body><main><div class="width-limiter"><section id="main-content" class="content">
+            <div class="main-heading"><h1>Trait <span class="trait">Sample</span></h1></div>
+            <pre class="rust item-decl"><code>pub trait Sample&lt;T, const N: usize = { 1 + 1 }&gt;: <a class="trait" href="trait.Super.html" title="trait demo::Super">Super</a>
+<div class="where">where
+    T: <a class="trait" href="trait.Bound.html" title="trait demo::Bound">Bound</a>,</div>{
+    // Required methods
+    fn <a href="#tymethod.unselected_req" class="fn">unselected_req</a>(&amp;self) -&gt; <a class="struct" href="struct.LeakedReq.html" title="struct demo::LeakedReq">LeakedReq</a>;
+    fn <a href="#tymethod.selected_req" class="fn">selected_req</a>(&amp;self) -&gt; <a class="enum" href="enum.KeptReq.html" title="enum demo::KeptReq">KeptReq</a>;
+<details class="toggle type-contents-toggle"><summary class="hideme"><span>Show 1 method</span></summary>    fn <a href="#method.prov" class="fn">prov</a>(&amp;self) -&gt; <a class="struct" href="struct.LeakedProv.html" title="struct demo::LeakedProv">LeakedProv</a> { ... }</details>}</code></pre>
+            <h2 id="required-methods" class="section-header">Required Methods</h2>
+            <div class="methods">
+                <section id="tymethod.unselected_req" class="method"><h4 class="code-header">fn <a href="#tymethod.unselected_req" class="fn">unselected_req</a>(&amp;self) -&gt; <a class="struct" href="struct.LeakedReq.html" title="struct demo::LeakedReq">LeakedReq</a></h4></section>
+                <section id="tymethod.selected_req" class="method"><h4 class="code-header">fn <a href="#tymethod.selected_req" class="fn">selected_req</a>(&amp;self) -&gt; <a class="enum" href="enum.KeptReq.html" title="enum demo::KeptReq">KeptReq</a></h4></section>
+            </div>
+        </section></div></main></body></html>"##;
+
+        let trait_res = markdown_members_from_html(
+            Path::new("trait.Sample.html"),
+            trait_html,
+            &["selected_req".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            trait_res
+                .content
+                .contains("- `Super` -> `trait demo::Super`\n")
+                && trait_res
+                    .content
+                    .contains("- `Bound` -> `trait demo::Bound`\n")
+                && trait_res
+                    .content
+                    .contains("- `KeptReq` -> `enum demo::KeptReq`\n"),
+            "{}",
+            trait_res.content
+        );
+        assert!(
+            !trait_res.content.contains("LeakedReq") && !trait_res.content.contains("LeakedProv"),
+            "{}",
+            trait_res.content
+        );
+
+        // Inline code span handles backticks safely.
+        assert_eq!(inline_code_span("SpanTraceStatus"), "`SpanTraceStatus`");
+        assert_eq!(inline_code_span("`quoted`"), "`` `quoted` ``");
     }
 }

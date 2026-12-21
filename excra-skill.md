@@ -33,7 +33,7 @@ excra 'jiff::Timestamp' --member from_second --member as_second
 excra 'pretty_assertions::StrComparison' --include-dev --member new
 ```
 
-- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections, active dependency/provider features, and bounded declared inactive feature candidates if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
+- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, appends distinct rustdoc type identities (`## Referenced Types (rustdoc identities)`) from the selected signatures when present (note: rustdoc identities can point into private/internal modules and are not guaranteed import paths), ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections, active dependency/provider features, and bounded declared inactive feature candidates if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
 
 Filter stdout along official `rustdoc` HTML section boundaries while keeping full
 Markdown cached on disk:

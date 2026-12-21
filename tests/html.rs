@@ -9059,3 +9059,151 @@ impl DualUnit {
         "{split_miss}"
     );
 }
+
+#[test]
+fn member_queries_carry_rustdoc_type_identities_without_polluting_cached_markdown() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["app"]
+exclude = ["typed-api", "ext-dep"]
+resolver = "3"
+"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+typed_api = { package = "typed-api", path = "../typed-api" }
+"#,
+        "",
+    );
+    member(
+        root,
+        "ext-dep",
+        r#"
+[package]
+name = "ext-dep"
+version = "0.1.0"
+edition = "2024"
+"#,
+        "pub struct ExternalToken;\n",
+    );
+    member(
+        root,
+        "typed-api",
+        r#"
+[package]
+name = "typed-api"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+ext_dep = { package = "ext-dep", path = "../ext-dep" }
+"#,
+        r#"
+pub struct StatusCode(u8);
+pub enum Mode { Fast, Safe }
+pub type ApiResult<T> = std::result::Result<T, StatusCode>;
+pub struct DocOnly;
+pub struct UnselectedOnly;
+pub trait SuperMarker {}
+
+pub struct Trace;
+impl Trace {
+    /// Returns status; see [`DocOnly`] for unrelated details.
+    pub fn status(&self, _ext: ext_dep::ExternalToken) -> StatusCode {
+        StatusCode(0)
+    }
+
+    pub fn open_io(&self, _path: impl AsRef<std::path::Path>) -> std::io::Result<&Self> {
+        Ok(self)
+    }
+
+    pub fn mode(&self) -> ApiResult<Mode> {
+        Ok(Mode::Fast)
+    }
+
+    pub fn ignored(&self) -> UnselectedOnly {
+        UnselectedOnly
+    }
+}
+
+pub trait Runner: SuperMarker {
+    fn unselected_req(&self) -> UnselectedOnly;
+    fn run(&self) -> Mode;
+}
+"#,
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // 1. Struct return type is explicitly identified as `struct`, unlinked external type is skipped cleanly,
+    //    and docblock / unselected method links are excluded.
+    let status = success(query(root, "typed_api::Trace", &["--member", "status"]));
+    assert!(
+        status.contains("#### `pub fn status(&self, _ext: ExternalToken) -> StatusCode`"),
+        "{status}"
+    );
+    let (_, status_refs) = status
+        .split_once("## Referenced Types (rustdoc identities)\n\n")
+        .expect("referenced types section present");
+    assert_eq!(
+        status_refs,
+        "- `Trace` -> `struct typed_api::Trace`\n- `StatusCode` -> `struct typed_api::StatusCode`\n\n"
+    );
+
+    // Cached full Markdown on disk stays complete and does not include the member-only footnote.
+    let trace_md = fs::read_to_string(paths(&status, "markdown: ").remove(0)).unwrap();
+    assert!(
+        !trace_md.contains("## Referenced Types (rustdoc identities)")
+            && trace_md.contains("pub fn ignored(&self) -> UnselectedOnly"),
+        "{trace_md}"
+    );
+
+    // 2. Type alias + std::io::Result preserve rustdoc identities verbatim (including enum vs type distinction).
+    let io_and_mode = success(query(
+        root,
+        "typed_api::Trace",
+        &[
+            "--member",
+            "open_io",
+            "--member",
+            "mode",
+            "--signatures-only",
+        ],
+    ));
+    assert!(
+        io_and_mode.contains("- `ApiResult` -> `type typed_api::ApiResult`\n")
+            && io_and_mode.contains("- `Mode` -> `enum typed_api::Mode`\n")
+            && io_and_mode.contains("- `Path` -> `struct std::path::Path`\n")
+            && io_and_mode.contains("- `Result` -> `type "),
+        "{io_and_mode}"
+    );
+
+    // 3. Trait member keeps supertrait identity from header and drops unselected required method's return type.
+    let runner = success(query(
+        root,
+        "typed_api::Runner",
+        &["--member", "run", "--signatures-only"],
+    ));
+    assert!(
+        runner.contains("- `SuperMarker` -> `trait typed_api::SuperMarker`\n")
+            && runner.contains("- `Mode` -> `enum typed_api::Mode`\n"),
+        "{runner}"
+    );
+    assert!(!runner.contains("UnselectedOnly"), "{runner}");
+}
