@@ -9207,3 +9207,111 @@ pub trait Runner: SuperMarker {
     );
     assert!(!runner.contains("UnselectedOnly"), "{runner}");
 }
+
+#[test]
+fn inactive_custom_library_hints_and_transitive_feature_suggestions_are_accurate() {
+    // EX-16 + EX-17:
+    // - Optional and platform-gated deps with custom [lib] name = "alias" index hints under `alias`,
+    //   while explicit Cargo dependency rename indexes under the rename.
+    // - Transitive enabling features are suggested; suppressed bare names and weak forwarding are not.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"plat-dep\", \"ren-dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"alias\"\n[features]\nopt_feat = []\n",
+        "pub struct Named;\n",
+    );
+    member(
+        root,
+        "plat-dep",
+        "[package]\nname = \"plat-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"plat_alias\"\n",
+        "pub struct Plat;\n",
+    );
+    member(
+        root,
+        "ren-dep",
+        "[package]\nname = \"ren-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"ignored_lib\"\n",
+        "pub struct Renamed;\n",
+    );
+    let opposite_target = if cfg!(windows) {
+        "cfg(unix)"
+    } else {
+        "cfg(windows)"
+    };
+    member(
+        root,
+        "app",
+        &format!(
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+dep = {{ path = "../dep", optional = true }}
+explicit_ren = {{ package = "ren-dep", path = "../ren-dep", optional = true }}
+[target.'{opposite_target}'.dependencies]
+plat-dep = {{ path = "../plat-dep" }}
+[features]
+dep = []
+unrelated = ["dep"]
+weak = ["dep?/opt_feat"]
+enable = ["dep:dep"]
+public = ["enable"]
+enable_ren = ["dep:explicit_ren"]
+"#
+        ),
+        "",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Custom [lib] name `alias`: suggests `enable` and `public`, never `unrelated` or `weak`.
+    let alias_err = failure(query(root, "alias::Named", &[]));
+    assert!(
+        alias_err.contains("`--features enable`")
+            && alias_err.contains("`--features public`")
+            && !alias_err.contains("unrelated")
+            && !alias_err.contains("weak"),
+        "{alias_err}"
+    );
+    // Package name `dep` (wrong import name) must not suggest `--features enable`.
+    let dep_err = failure(query(root, "dep::Named", &[]));
+    assert!(
+        !dep_err.contains("optional dependency"),
+        "wrong import name must not get optional hint: {dep_err}"
+    );
+    // Retrying with `--features public` succeeds.
+    let ok = success(query(
+        root,
+        "alias::Named",
+        &["--features", "public", "--section", "declaration"],
+    ));
+    assert!(ok.contains("pub struct Named;"), "{ok}");
+
+    // Platform-gated custom [lib] name `plat_alias` reports target hint under `plat_alias`.
+    let plat_err = failure(query(root, "plat_alias::Plat", &[]));
+    assert!(
+        plat_err.contains(opposite_target) && plat_err.contains("--target"),
+        "{plat_err}"
+    );
+    let plat_pkg_err = failure(query(root, "plat_dep::Plat", &[]));
+    assert!(!plat_pkg_err.contains("--target"), "{plat_pkg_err}");
+
+    // Explicit Cargo dependency rename indexes under `explicit_ren`, not `ignored_lib`.
+    let ren_err = failure(query(root, "explicit_ren::Renamed", &[]));
+    assert!(ren_err.contains("`--features enable_ren`"), "{ren_err}");
+    let ignored_err = failure(query(root, "ignored_lib::Renamed", &[]));
+    assert!(!ignored_err.contains("enable_ren"), "{ignored_err}");
+}

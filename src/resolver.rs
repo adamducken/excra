@@ -339,8 +339,8 @@ fn index_dependencies(
             if !dependency_kind_allowed(dep.kind, filter) {
                 continue;
             }
-            let alias = dep.rename.as_deref().unwrap_or(&dep.name);
-            let crate_name = alias.replace('-', "_");
+            let feature_key = dep.rename.as_deref().unwrap_or(&dep.name);
+            let crate_name = inactive_dependency_import_name(metadata, dep);
             let platform_matches = platform.is_none_or(|(target, host, root_is_host)| {
                 let effective = if dep.kind == DependencyKind::Build
                     || (root_is_host && dep.kind == DependencyKind::Normal)
@@ -363,7 +363,7 @@ fn index_dependencies(
             }
             if dep.optional {
                 let features = deps.inactive_optional.entry(crate_name).or_default();
-                for name in enabling_features(package, alias) {
+                for name in enabling_features(package, feature_key) {
                     if !features.contains(&name) {
                         features.push(name);
                     }
@@ -375,19 +375,120 @@ fn index_dependencies(
     deps
 }
 
-fn enabling_features(package: &Package, alias: &str) -> Vec<String> {
-    let dep_prefix = format!("dep:{alias}");
-    let strong_prefix = format!("{alias}/");
-    let mut features = Vec::new();
-    for (feature, activates) in &package.features {
-        if activates
-            .iter()
-            .any(|item| item == &dep_prefix || item == alias || item.starts_with(&strong_prefix))
+fn inactive_dependency_import_name(
+    metadata: &Metadata,
+    dep: &cargo_metadata::Dependency,
+) -> String {
+    if let Some(rename) = &dep.rename {
+        return rename.replace('-', "_");
+    }
+    if let Some(path) = &dep.path
+        && let Some(lib_name) = manifest_library_name(path.as_std_path())
+    {
+        return lib_name.replace('-', "_");
+    }
+    let mut matched_lib_names = Vec::new();
+    for pkg in &metadata.packages {
+        if pkg.name.as_str() != dep.name || !dep.req.matches(&pkg.version) {
+            continue;
+        }
+        if let Some(dep_path) = &dep.path
+            && pkg.manifest_path.parent() != Some(dep_path.as_path())
         {
+            continue;
+        }
+        if let Ok(lib) = library_target(pkg) {
+            let normalized = lib.name.replace('-', "_");
+            if !matched_lib_names.contains(&normalized) {
+                matched_lib_names.push(normalized);
+            }
+        }
+    }
+    if let [unique] = matched_lib_names.as_slice() {
+        return unique.clone();
+    }
+    dep.name.replace('-', "_")
+}
+
+fn manifest_library_name(directory: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(directory.join("Cargo.toml")).ok()?;
+    let table = contents.parse::<toml::Table>().ok()?;
+    table
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn enabling_features(package: &Package, alias: &str) -> Vec<String> {
+    let dep_syntax = format!("dep:{alias}");
+    let strong_prefix = format!("{alias}/");
+    let has_explicit_dep = package
+        .features
+        .values()
+        .any(|activates| activates.iter().any(|item| item == &dep_syntax));
+    let mut features = Vec::new();
+    for feature in package.features.keys() {
+        let mut visited = std::collections::HashSet::new();
+        if feature_activates_dependency(
+            package,
+            feature,
+            alias,
+            &dep_syntax,
+            &strong_prefix,
+            has_explicit_dep,
+            &mut visited,
+        ) {
             features.push(feature.clone());
         }
     }
+    if !has_explicit_dep && !package.features.contains_key(alias) {
+        features.push(alias.to_string());
+    }
+    features.sort();
+    features.dedup();
     features
+}
+
+fn feature_activates_dependency<'a>(
+    package: &'a Package,
+    feature: &'a str,
+    alias: &str,
+    dep_syntax: &str,
+    strong_prefix: &str,
+    has_explicit_dep: bool,
+    visited: &mut std::collections::HashSet<&'a str>,
+) -> bool {
+    if !visited.insert(feature) {
+        return false;
+    }
+    let Some(activates) = package.features.get(feature) else {
+        return false;
+    };
+    for item in activates {
+        if item == dep_syntax || item.starts_with(strong_prefix) {
+            return true;
+        }
+        if item.starts_with("dep:") || item.contains('/') {
+            continue;
+        }
+        if package.features.contains_key(item.as_str()) {
+            if feature_activates_dependency(
+                package,
+                item,
+                alias,
+                dep_syntax,
+                strong_prefix,
+                has_explicit_dep,
+                visited,
+            ) {
+                return true;
+            }
+        } else if !has_explicit_dep && item == alias {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -922,5 +1023,39 @@ edition = "2024"
         let err = resolve_dependency(&metadata.packages, &deps, "cargo_metadata").unwrap_err();
         assert!(err.contains("matched multiple direct dependencies"));
         assert!(err.contains("normal"));
+    }
+
+    #[test]
+    fn enabling_features_follows_transitive_refs_ignores_suppressed_and_weak_and_handles_cycles() {
+        let mut package = metadata().root_package().unwrap().clone();
+        package.features.clear();
+        package.features.insert("dep".into(), vec![]);
+        package
+            .features
+            .insert("unrelated".into(), vec!["dep".into()]);
+        package
+            .features
+            .insert("weak".into(), vec!["dep?/extra".into()]);
+        package
+            .features
+            .insert("enable".into(), vec!["dep:dep".into()]);
+        package
+            .features
+            .insert("public".into(), vec!["enable".into()]);
+        package
+            .features
+            .insert("strong".into(), vec!["dep/feat".into()]);
+        package
+            .features
+            .insert("cycle_a".into(), vec!["cycle_b".into()]);
+        package
+            .features
+            .insert("cycle_b".into(), vec!["cycle_a".into()]);
+        package
+            .features
+            .insert("cycle_hit".into(), vec!["cycle_a".into(), "public".into()]);
+
+        let found = enabling_features(&package, "dep");
+        assert_eq!(found, vec!["cycle_hit", "enable", "public", "strong"]);
     }
 }
