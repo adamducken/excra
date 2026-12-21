@@ -23,9 +23,9 @@ pub(super) struct ExternalCrate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct HtmlItem {
-    pub(super) page: PathBuf,
-    pub(super) fragment: Option<String>,
+pub(crate) struct HtmlItem {
+    pub(crate) page: PathBuf,
+    pub(crate) fragment: Option<String>,
 }
 
 impl HtmlItem {

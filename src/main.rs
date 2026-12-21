@@ -292,8 +292,23 @@ fn run() -> Result<(), String> {
             );
         }
     }
+    type AncestorKey = (
+        cargo_graph::UnitKey,
+        Option<rustdoc_html::HtmlItem>,
+        Vec<String>,
+        u8,
+    );
+    type DispatchedKey = (
+        usize,
+        Option<usize>,
+        cargo_graph::UnitKey,
+        Option<rustdoc_html::HtmlItem>,
+        Vec<String>,
+        bool,
+    );
     struct ResolvedPage {
         page: PathBuf,
+        fragment: Option<String>,
         markdown: PathBuf,
         content: String,
         filtered: bool,
@@ -307,10 +322,23 @@ fn run() -> Result<(), String> {
     struct PendingLookup {
         query_index: usize,
         unit: cargo_graph::UnitKey,
+        start: Option<rustdoc_html::HtmlItem>,
         path: Vec<String>,
         self_parent: bool,
         namespaces: u8,
-        ancestors: Vec<(cargo_graph::UnitKey, Vec<String>, u8)>,
+        ancestors: Vec<AncestorKey>,
+        barrier: Option<usize>,
+    }
+    struct PrefixBarrier {
+        query_index: usize,
+        parent_barrier: Option<usize>,
+        remaining_path: Vec<String>,
+        self_parent: bool,
+        final_namespaces: u8,
+        ancestors: Vec<AncestorKey>,
+        resolved: Vec<(cargo_graph::UnitKey, rustdoc_html::HtmlItem)>,
+        in_flight: usize,
+        deferred_miss: Option<DeferredLookupMiss>,
     }
 
     const MAX_EXTERNAL_HOPS: usize = 16;
@@ -340,8 +368,8 @@ fn run() -> Result<(), String> {
         }
         let mut results: Vec<Vec<ResolvedPage>> = (0..group.len()).map(|_| Vec::new()).collect();
         let mut pending = Vec::with_capacity(group.len());
-        let mut dispatched: HashMap<(usize, cargo_graph::UnitKey, Vec<String>, bool), u8> =
-            HashMap::new();
+        let mut barriers: Vec<PrefixBarrier> = Vec::new();
+        let mut dispatched: HashMap<DispatchedKey, u8> = HashMap::new();
         for (query_index, (_, import, _, unit)) in group.iter().enumerate() {
             let path = import
                 .segments
@@ -355,18 +383,76 @@ fn run() -> Result<(), String> {
                 1 | 2 | 4
             };
             dispatched.insert(
-                (query_index, unit.clone(), path.clone(), import.self_parent),
+                (
+                    query_index,
+                    None,
+                    unit.clone(),
+                    None,
+                    path.clone(),
+                    import.self_parent,
+                ),
                 namespaces,
             );
             pending.push(PendingLookup {
                 query_index,
                 unit: unit.clone(),
+                start: None,
                 path,
                 self_parent: import.self_parent,
                 namespaces,
                 ancestors: Vec::new(),
+                barrier: None,
             });
         }
+        let enqueue_pending = |dispatched: &mut HashMap<DispatchedKey, u8>,
+                               pending: &mut Vec<PendingLookup>,
+                               query_index: usize,
+                               barrier: Option<usize>,
+                               unit: cargo_graph::UnitKey,
+                               start: Option<rustdoc_html::HtmlItem>,
+                               path: Vec<String>,
+                               self_parent: bool,
+                               namespaces: u8,
+                               ancestors: Vec<AncestorKey>|
+         -> bool {
+            let key = (
+                query_index,
+                barrier,
+                unit.clone(),
+                start.clone(),
+                path.clone(),
+                self_parent,
+            );
+            let seen_ns = dispatched.entry(key).or_insert(0);
+            let new_ns = namespaces & !*seen_ns;
+            if new_ns == 0 {
+                return false;
+            }
+            *seen_ns |= new_ns;
+            if let Some(existing) = pending.iter_mut().find(|queued| {
+                queued.query_index == query_index
+                    && queued.barrier == barrier
+                    && queued.unit == unit
+                    && queued.start == start
+                    && queued.path == path
+                    && queued.self_parent == self_parent
+            }) {
+                existing.namespaces |= new_ns;
+                false
+            } else {
+                pending.push(PendingLookup {
+                    query_index,
+                    unit,
+                    start,
+                    path,
+                    self_parent,
+                    namespaces: new_ns,
+                    ancestors,
+                    barrier,
+                });
+                true
+            }
+        };
         while !pending.is_empty() {
             let mut batches: Vec<(cargo_graph::UnitKey, Vec<PendingLookup>)> = Vec::new();
             for item in pending.drain(..) {
@@ -399,14 +485,20 @@ fn run() -> Result<(), String> {
                     resolved_local,
                     pages,
                     batch_external,
+                    batch_competitions,
+                    batch_barrier_hits,
+                    batch_barrier_done,
                     batch_verified_owners,
                     batch_deferred_misses,
                     batch_miss_units,
                 ) = loop {
                     let mut lookup = docs.lookup();
                     let mut resolved_local = Vec::with_capacity(batch.len());
-                    let mut pages = Vec::with_capacity(batch.len());
+                    let mut pages: Vec<PathBuf> = Vec::with_capacity(batch.len());
                     let mut batch_external = Vec::new();
+                    let mut batch_competitions = Vec::new();
+                    let mut batch_barrier_hits = Vec::new();
+                    let mut batch_barrier_done = Vec::new();
                     let mut batch_verified_owners = Vec::new();
                     let mut batch_deferred_misses = Vec::new();
                     let mut batch_miss_units = Vec::new();
@@ -414,32 +506,124 @@ fn run() -> Result<(), String> {
                     for item in &batch {
                         let import_index = group[item.query_index].0;
                         let display_path = group[item.query_index].1.full_path();
-                        let outcome = match lookup.find_target(
-                            &crate_name,
-                            &item.path,
-                            item.self_parent,
-                            item.namespaces,
-                            &display_path,
-                        ) {
+                        let lookup_res = match &item.start {
+                            Some(start) => lookup.find_target_from(
+                                start.clone(),
+                                &item.path,
+                                item.self_parent,
+                                item.namespaces,
+                                &display_path,
+                            ),
+                            None => lookup.find_target(
+                                &crate_name,
+                                &item.path,
+                                item.self_parent,
+                                item.namespaces,
+                                &display_path,
+                            ),
+                        };
+                        let outcome = match lookup_res {
                             Ok(outcome) => outcome,
                             Err(rustdoc_html::LookupError::MissingCachedPage(path)) => {
                                 missing_cached = Some(path);
                                 break;
                             }
                             Err(rustdoc_html::LookupError::NoMemberPage(message)) => {
-                                batch_deferred_misses.push((
-                                    import_index,
-                                    DeferredLookupMiss::NoMemberPage(message),
-                                ));
+                                let deferred = DeferredLookupMiss::NoMemberPage(message);
+                                if let Some(barrier_id) = item.barrier {
+                                    batch_barrier_done.push((barrier_id, Some(deferred)));
+                                } else {
+                                    batch_deferred_misses.push((import_index, deferred));
+                                }
                                 continue;
                             }
                             Err(rustdoc_html::LookupError::NonOwnerBinding(message)) => {
-                                batch_deferred_misses
-                                    .push((import_index, DeferredLookupMiss::NonOwner(message)));
+                                let deferred = DeferredLookupMiss::NonOwner(message);
+                                if let Some(barrier_id) = item.barrier {
+                                    batch_barrier_done.push((barrier_id, Some(deferred)));
+                                } else {
+                                    batch_deferred_misses.push((import_index, deferred));
+                                }
                                 continue;
                             }
                             Err(error) => return Err(error.to_string()),
                         };
+                        if let Some(competition) = outcome.competition {
+                            let mut next_ancestors = item.ancestors.clone();
+                            next_ancestors.push((
+                                unit.clone(),
+                                item.start.clone(),
+                                item.path.clone(),
+                                item.namespaces,
+                            ));
+                            if next_ancestors.len() > MAX_EXTERNAL_HOPS {
+                                return Err(format!(
+                                    "too many external re-export hops for item '{display_path}'"
+                                ));
+                            }
+                            for ext in &competition.external_prefixes {
+                                if next_ancestors.iter().any(
+                                    |(prev_unit, prev_start, prev_path, prev_ns)| {
+                                        *prev_unit == ext.unit
+                                            && prev_start.is_none()
+                                            && *prev_path == ext.path
+                                            && (prev_ns & 1) != 0
+                                    },
+                                ) {
+                                    return Err(format!(
+                                        "cycle in external rustdoc re-exports for item '{display_path}'"
+                                    ));
+                                }
+                            }
+                            batch_competitions.push((
+                                item.query_index,
+                                item.barrier,
+                                competition,
+                                next_ancestors,
+                            ));
+                            continue;
+                        }
+                        if let Some(barrier_id) = item.barrier {
+                            for matched in outcome.pages {
+                                batch_barrier_hits.push((barrier_id, matched.item));
+                            }
+                            if !outcome.external.is_empty() {
+                                let mut next_ancestors = item.ancestors.clone();
+                                next_ancestors.push((
+                                    unit.clone(),
+                                    item.start.clone(),
+                                    item.path.clone(),
+                                    item.namespaces,
+                                ));
+                                if next_ancestors.len() > MAX_EXTERNAL_HOPS {
+                                    return Err(format!(
+                                        "too many external re-export hops for item '{display_path}'"
+                                    ));
+                                }
+                                for ext in outcome.external {
+                                    if next_ancestors.iter().any(
+                                        |(prev_unit, prev_start, prev_path, prev_ns)| {
+                                            *prev_unit == ext.unit
+                                                && prev_start.is_none()
+                                                && *prev_path == ext.path
+                                                && (prev_ns & ext.namespaces) != 0
+                                        },
+                                    ) {
+                                        return Err(format!(
+                                            "cycle in external rustdoc re-exports for item '{display_path}'"
+                                        ));
+                                    }
+                                    batch_external.push((
+                                        item.query_index,
+                                        Some(barrier_id),
+                                        ext,
+                                        next_ancestors.clone(),
+                                    ));
+                                }
+                            }
+                            batch_barrier_done.push((barrier_id, None));
+                            continue;
+                        }
                         if outcome.matched_variant && args.section_filter.has_members() {
                             batch_deferred_misses.push((
                                 import_index,
@@ -458,35 +642,43 @@ fn run() -> Result<(), String> {
                         {
                             batch_miss_units.push((import_index, item.query_index, unit.clone()));
                         }
-                        for (page, _) in &outcome.pages {
-                            pages.push(page.clone());
+                        for matched in &outcome.pages {
+                            if !pages.contains(&matched.item.page) {
+                                pages.push(matched.item.page.clone());
+                            }
                         }
                         if !outcome.pages.is_empty() {
                             resolved_local.push((item.query_index, outcome.pages));
                         }
                         if !outcome.external.is_empty() {
                             let mut next_ancestors = item.ancestors.clone();
-                            next_ancestors.push((unit.clone(), item.path.clone(), item.namespaces));
+                            next_ancestors.push((
+                                unit.clone(),
+                                item.start.clone(),
+                                item.path.clone(),
+                                item.namespaces,
+                            ));
                             if next_ancestors.len() > MAX_EXTERNAL_HOPS {
                                 return Err(format!(
                                     "too many external re-export hops for item '{display_path}'"
                                 ));
                             }
                             for ext in outcome.external {
-                                if next_ancestors
-                                    .iter()
-                                    .any(|(prev_unit, prev_path, prev_ns)| {
+                                if next_ancestors.iter().any(
+                                    |(prev_unit, prev_start, prev_path, prev_ns)| {
                                         *prev_unit == ext.unit
+                                            && prev_start.is_none()
                                             && *prev_path == ext.path
                                             && (prev_ns & ext.namespaces) != 0
-                                    })
-                                {
+                                    },
+                                ) {
                                     return Err(format!(
                                         "cycle in external rustdoc re-exports for item '{display_path}'"
                                     ));
                                 }
                                 batch_external.push((
                                     item.query_index,
+                                    None,
                                     ext,
                                     next_ancestors.clone(),
                                 ));
@@ -509,6 +701,9 @@ fn run() -> Result<(), String> {
                         resolved_local,
                         pages,
                         batch_external,
+                        batch_competitions,
+                        batch_barrier_hits,
+                        batch_barrier_done,
                         batch_verified_owners,
                         batch_deferred_misses,
                         batch_miss_units,
@@ -539,32 +734,156 @@ fn run() -> Result<(), String> {
                         });
                     }
                 }
-                for (query_index, ext, next_ancestors) in batch_external {
-                    let key = (
+                for (barrier_id, hit_item) in batch_barrier_hits {
+                    let resolved = &mut barriers[barrier_id].resolved;
+                    if !resolved
+                        .iter()
+                        .any(|(u, existing)| *u == unit && *existing == hit_item)
+                    {
+                        resolved.push((unit.clone(), hit_item));
+                    }
+                }
+                for (query_index, barrier_id, ext, next_ancestors) in batch_external {
+                    if enqueue_pending(
+                        &mut dispatched,
+                        &mut pending,
                         query_index,
-                        ext.unit.clone(),
-                        ext.path.clone(),
+                        barrier_id,
+                        ext.unit,
+                        None,
+                        ext.path,
                         ext.self_parent,
-                    );
-                    let seen_ns = dispatched.entry(key).or_insert(0);
-                    let new_ns = ext.namespaces & !*seen_ns;
-                    if new_ns != 0 {
-                        *seen_ns |= new_ns;
-                        if let Some(existing) = pending.iter_mut().find(|queued| {
-                            queued.query_index == query_index
-                                && queued.unit == ext.unit
-                                && queued.path == ext.path
-                                && queued.self_parent == ext.self_parent
+                        ext.namespaces,
+                        next_ancestors,
+                    ) && let Some(barrier_id) = barrier_id
+                    {
+                        barriers[barrier_id].in_flight += 1;
+                    }
+                }
+                let mut completed_barriers = Vec::new();
+                for (query_index, parent_barrier, competition, next_ancestors) in batch_competitions
+                {
+                    let mut initial_resolved = Vec::new();
+                    for local in competition.local_prefix {
+                        if !initial_resolved
+                            .iter()
+                            .any(|(u, existing)| *u == unit && *existing == local.item)
+                        {
+                            initial_resolved.push((unit.clone(), local.item));
+                        }
+                    }
+                    let child_id = barriers.len();
+                    barriers.push(PrefixBarrier {
+                        query_index,
+                        parent_barrier,
+                        remaining_path: competition.remaining_path,
+                        self_parent: competition.self_parent,
+                        final_namespaces: competition.final_namespaces,
+                        ancestors: next_ancestors.clone(),
+                        resolved: initial_resolved,
+                        in_flight: 0,
+                        deferred_miss: None,
+                    });
+                    for ext in competition.external_prefixes {
+                        if enqueue_pending(
+                            &mut dispatched,
+                            &mut pending,
+                            query_index,
+                            Some(child_id),
+                            ext.unit,
+                            None,
+                            ext.path,
+                            false,
+                            1,
+                            next_ancestors.clone(),
+                        ) {
+                            barriers[child_id].in_flight += 1;
+                        }
+                    }
+                    if barriers[child_id].in_flight == 0 {
+                        completed_barriers.push(child_id);
+                    }
+                }
+                for (barrier_id, deferred) in batch_barrier_done {
+                    if let Some(deferred) = deferred
+                        && matches!(
+                            barriers[barrier_id].deferred_miss,
+                            None | Some(DeferredLookupMiss::NonOwner(_))
+                        )
+                    {
+                        barriers[barrier_id].deferred_miss = Some(deferred);
+                    }
+                    barriers[barrier_id].in_flight -= 1;
+                    if barriers[barrier_id].in_flight == 0 {
+                        completed_barriers.push(barrier_id);
+                    }
+                }
+                while let Some(barrier_id) = completed_barriers.pop() {
+                    let query_index = barriers[barrier_id].query_index;
+                    let parent_barrier = barriers[barrier_id].parent_barrier;
+                    let resolved = std::mem::take(&mut barriers[barrier_id].resolved);
+                    if resolved.len() > 1 {
+                        return Err(format!(
+                            "ambiguous rustdoc HTML matches for item '{}'; cannot establish one canonical definition",
+                            group[query_index].1.full_path()
+                        ));
+                    }
+                    if let Some((winner_unit, winner_item)) = resolved.into_iter().next() {
+                        let remaining_path =
+                            std::mem::take(&mut barriers[barrier_id].remaining_path);
+                        let self_parent = barriers[barrier_id].self_parent;
+                        let final_namespaces = barriers[barrier_id].final_namespaces;
+                        let ancestors = std::mem::take(&mut barriers[barrier_id].ancestors);
+                        let spawned = enqueue_pending(
+                            &mut dispatched,
+                            &mut pending,
+                            query_index,
+                            parent_barrier,
+                            winner_unit,
+                            Some(winner_item),
+                            remaining_path,
+                            self_parent,
+                            final_namespaces,
+                            ancestors,
+                        );
+                        if !spawned && let Some(parent_id) = parent_barrier {
+                            barriers[parent_id].in_flight -= 1;
+                            if barriers[parent_id].in_flight == 0 {
+                                completed_barriers.push(parent_id);
+                            }
+                        }
+                    } else if let Some(parent_id) = parent_barrier {
+                        if let Some(deferred) = barriers[barrier_id].deferred_miss.take()
+                            && matches!(
+                                barriers[parent_id].deferred_miss,
+                                None | Some(DeferredLookupMiss::NonOwner(_))
+                            )
+                        {
+                            barriers[parent_id].deferred_miss = Some(deferred);
+                        }
+                        barriers[parent_id].in_flight -= 1;
+                        if barriers[parent_id].in_flight == 0 {
+                            completed_barriers.push(parent_id);
+                        }
+                    } else if let Some(deferred) = barriers[barrier_id].deferred_miss.take() {
+                        let import_index = group[query_index].0;
+                        let slot = &mut import_deferred_miss[import_index];
+                        if matches!(slot, None | Some(DeferredLookupMiss::NonOwner(_))) {
+                            *slot = Some(deferred);
+                        }
+                    } else {
+                        let (import_index, _, dependency, direct_unit) = &group[query_index];
+                        let context = dependency_context_label(dependency);
+                        let list = &mut import_miss_contexts[*import_index];
+                        if !list.iter().any(|existing| {
+                            existing.context == context
+                                && existing.direct_unit == *direct_unit
+                                && existing.provider_unit == *direct_unit
                         }) {
-                            existing.namespaces |= new_ns;
-                        } else {
-                            pending.push(PendingLookup {
-                                query_index,
-                                unit: ext.unit,
-                                path: ext.path,
-                                self_parent: ext.self_parent,
-                                namespaces: new_ns,
-                                ancestors: next_ancestors,
+                            list.push(ItemMissContext {
+                                context,
+                                direct_unit: direct_unit.clone(),
+                                provider_unit: direct_unit.clone(),
                             });
                         }
                     }
@@ -574,10 +893,11 @@ fn run() -> Result<(), String> {
                 }
                 let markdown_contents = docs.ensure_markdown_pages(&pages, &args.section_filter)?;
                 for (query_index, found) in resolved_local {
-                    for (page, namespaces) in found {
-                        let page_md = &markdown_contents[&page];
+                    for matched in found {
+                        let page_md = &markdown_contents[&matched.item.page];
                         results[query_index].push(ResolvedPage {
-                            page,
+                            page: matched.item.page,
+                            fragment: matched.item.fragment,
                             markdown: page_md.markdown.clone(),
                             content: page_md.content.clone(),
                             filtered: page_md.filtered,
@@ -585,7 +905,7 @@ fn run() -> Result<(), String> {
                             omitted_sections: page_md.omitted_sections.clone(),
                             matched_members: page_md.matched_members.clone(),
                             searched_sections: page_md.searched_sections.clone(),
-                            namespaces,
+                            namespaces: matched.namespaces,
                             unit: unit.clone(),
                         });
                     }
@@ -598,7 +918,11 @@ fn run() -> Result<(), String> {
         {
             let mut entries: Vec<ResolvedPage> = Vec::new();
             for entry in results[query_index].drain(..) {
-                if let Some(existing) = entries.iter_mut().find(|item| item.page == entry.page) {
+                if let Some(existing) = entries.iter_mut().find(|item| {
+                    item.unit == entry.unit
+                        && item.page == entry.page
+                        && item.fragment == entry.fragment
+                }) {
                     existing.namespaces |= entry.namespaces;
                 } else {
                     entries.push(entry);
@@ -622,6 +946,7 @@ fn run() -> Result<(), String> {
                     .trailing_zeros()
                     .cmp(&right.namespaces.trailing_zeros())
                     .then_with(|| left.page.cmp(&right.page))
+                    .then_with(|| left.fragment.cmp(&right.fragment))
             });
             import_matched[*import_index] = true;
             let direct_features = unit_feature_summary(&index, &feature_graph, direct_unit);
@@ -1158,15 +1483,12 @@ fn format_missing_members_error(
             .join(", ");
         format!("members {list}")
     };
-    let scope = format_searched_scope(searched_sections);
-    match feature_context {
-        Some(features) => format!(
-            "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched; {features})"
-        ),
-        None => format!(
-            "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched)"
-        ),
+    let mut clauses = vec![format_searched_scope(searched_sections)];
+    clauses.push("trait impls, deref targets, and extension traits are not searched".to_string());
+    if let Some(features) = feature_context {
+        clauses.push(features.to_string());
     }
+    format!("{subject} not found on '{owner}' ({})", clauses.join("; "))
 }
 
 fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch]) -> String {
@@ -1197,17 +1519,19 @@ fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch
                 .map(|member| format!("'{member}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let scope = format_searched_scope(&entry.searched_sections);
-            match format_unit_miss_features(
+            let mut clauses = vec![format_searched_scope(&entry.searched_sections)];
+            if let Some(features) = format_unit_miss_features(
                 entry.direct_features.as_ref(),
                 entry.provider_features.as_ref(),
                 entry.same_unit,
             ) {
-                Some(features) => {
-                    format!("{}: missing {missing} ({scope}; {features})", entry.context)
-                }
-                None => format!("{}: missing {missing} ({scope})", entry.context),
+                clauses.push(features);
             }
+            format!(
+                "{}: missing {missing} ({})",
+                entry.context,
+                clauses.join("; ")
+            )
         })
         .collect::<Vec<_>>()
         .join("; ");

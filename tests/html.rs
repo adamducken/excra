@@ -7362,6 +7362,29 @@ pub struct Flip;
 pub mod Flip {
     pub struct Item;
 }
+
+#[cfg(feature = "normal")]
+pub mod RevFlip {
+    pub struct Item;
+}
+#[cfg(feature = "build")]
+pub struct RevFlip;
+
+#[cfg(feature = "normal")]
+pub use E::Next as VarOrMod;
+#[cfg(feature = "build")]
+pub mod VarOrMod {
+    pub struct Z;
+}
+
+#[cfg(feature = "normal")]
+pub mod RevVarOrMod {
+    pub struct Z;
+}
+#[cfg(feature = "build")]
+pub use E::Next as RevVarOrMod;
+
+pub use E::Next as BothVar;
 "#,
     );
     member(
@@ -7370,11 +7393,11 @@ pub mod Flip {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
          [dependencies]\ndep = { path = \"../dep\", features = [\"normal\"] }\n\
          [build-dependencies]\ndep = { path = \"../dep\", features = [\"build\"] }\n",
-        "pub fn use_normal() { dep::Split::open(); let _ = (dep::OneComplete::open, dep::BothComplete::open, dep::Mixed, dep::Flip); }\n",
+        "pub fn use_normal() { dep::Split::open(); let _ = (dep::OneComplete::open, dep::BothComplete::open, dep::Mixed, dep::Flip, dep::RevFlip::Item, dep::VarOrMod, dep::RevVarOrMod::Z, dep::BothVar); }\n",
     );
     fs::write(
         root.join("app/build.rs"),
-        "fn main() { dep::OneComplete::close(); dep::Mixed::run(); let _ = dep::Flip::Item; }\n",
+        "fn main() { dep::OneComplete::close(); dep::Mixed::run(); let _ = (dep::Flip::Item, dep::RevFlip, dep::VarOrMod::Z, dep::RevVarOrMod, dep::BothVar); }\n",
     )
     .unwrap();
     success(
@@ -7455,6 +7478,54 @@ pub mod Flip {
     // 6. Variant-only query (normal only, no --include-build) still reports the variant error.
     let var_only = failure(query(root, "dep::Mixed", &["--member", "run"]));
     assert!(var_only.contains("enum variant"), "{var_only}");
+
+    // 7. EX-13: Incompatible parent shape (variant or struct) in one context must not abort
+    // a valid module traversal or grouped-self import in the other context, in either order.
+    let var_then_mod = success(query(
+        root,
+        "dep::VarOrMod::Z",
+        &["--include-build", "--section", "declaration"],
+    ));
+    assert!(
+        var_then_mod.contains("dependency: build\n") && var_then_mod.contains("pub struct Z;"),
+        "{var_then_mod}"
+    );
+    let mod_then_var = success(query(
+        root,
+        "dep::RevVarOrMod::Z",
+        &["--include-build", "--section", "declaration"],
+    ));
+    assert!(
+        mod_then_var.contains("dependency: normal\n") && mod_then_var.contains("pub struct Z;"),
+        "{mod_then_var}"
+    );
+    let self_build = success(query(
+        root,
+        "use dep::Flip::{self};",
+        &["--include-build", "--section", "structs"],
+    ));
+    assert!(
+        self_build.contains("dependency: build\n") && self_build.contains("Item"),
+        "{self_build}"
+    );
+    let self_normal = success(query(
+        root,
+        "use dep::RevFlip::{self};",
+        &["--include-build", "--section", "structs"],
+    ));
+    assert!(
+        self_normal.contains("dependency: normal\n") && self_normal.contains("Item"),
+        "{self_normal}"
+    );
+
+    // Controls where neither active context matches still return the exact error.
+    let no_mod = failure(query(root, "dep::BothVar::Z", &["--include-build"]));
+    assert!(no_mod.contains("has no rustdoc HTML page"), "{no_mod}");
+    let no_self = failure(query(root, "use dep::Flip::{self};", &[]));
+    assert!(
+        no_self.contains("cannot be a self import parent"),
+        "{no_self}"
+    );
 }
 
 #[test]
@@ -10050,4 +10121,276 @@ pub mod sub {
             "{import}: {report}"
         );
     }
+}
+
+#[test]
+fn ambiguous_module_prefixes_fail_before_descending_into_children() {
+    // EX-04: Competing external+external and local+external module prefixes must
+    // resolve to canonical type-namespace identities before descending into children.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"alpha\", \"beta\", \"gamma\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "gamma",
+        "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub mod same { pub struct FromGamma; }\n",
+    );
+    member(
+        root,
+        "alpha",
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngamma = { path = \"../gamma\" }\n",
+        "pub mod shared { pub struct FromAlpha; pub struct Common; }\n#[doc(no_inline)] pub use ::gamma::same as same_mod;\n",
+    );
+    member(
+        root,
+        "beta",
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngamma = { path = \"../gamma\" }\n",
+        "pub mod shared { pub struct Common; }\n#[doc(no_inline)] pub use ::gamma::same as same_mod;\n",
+    );
+    member(
+        root,
+        "dep",
+        r#"
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+alpha = { path = "../alpha" }
+beta = { path = "../beta" }
+"#,
+        r#"
+pub mod a {
+    #[doc(no_inline)] pub use ::alpha::shared;
+    #[doc(no_inline)] pub use ::alpha::same_mod;
+}
+pub mod b {
+    #[doc(no_inline)] pub use ::beta::shared;
+    #[doc(no_inline)] pub use ::beta::same_mod;
+}
+pub mod api {
+    #[doc(no_inline)] pub use crate::a::*;
+    #[doc(no_inline)] pub use crate::b::*;
+}
+pub mod local_holder {
+    pub mod shared { pub struct FromLocal; }
+}
+pub mod mixed {
+    #[doc(no_inline)] pub use crate::local_holder::*;
+    #[doc(no_inline)] pub use crate::a::*;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn ok(_: dep::api::same_mod::FromGamma) {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    for path in [
+        "dep::api::shared",
+        "dep::api::shared::FromAlpha",
+        "dep::api::shared::Common",
+        "dep::mixed::shared",
+        "dep::mixed::shared::FromAlpha",
+        "dep::mixed::shared::FromLocal",
+    ] {
+        let err = failure(query(root, path, &["--section", "declaration"]));
+        assert!(err.contains("ambiguous"), "{path}: {err}");
+    }
+
+    let same = success(query(
+        root,
+        "dep::api::same_mod::FromGamma",
+        &["--section", "declaration"],
+    ));
+    assert!(
+        same.contains("re-exported from: gamma") && same.contains("pub struct FromGamma;"),
+        "{same}"
+    );
+}
+
+#[test]
+fn external_enum_variant_aliases_distinguish_variants_while_deduplicating_same_variant() {
+    // EX-05: Two external no_inline aliases of the same variant deduplicate,
+    // while aliases of two distinct variants on the same enum fail as ambiguous.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"alpha\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "alpha",
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub enum E { A, B }\n",
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+        r#"
+pub mod a {
+    #[doc(no_inline)] pub use ::alpha::E::A as V;
+    #[doc(no_inline)] pub use ::alpha::E::A as Same;
+}
+pub mod b {
+    #[doc(no_inline)] pub use ::alpha::E::B as V;
+    #[doc(no_inline)] pub use ::alpha::E::A as Same;
+}
+pub mod api {
+    #[doc(no_inline)] pub use crate::a::*;
+    #[doc(no_inline)] pub use crate::b::*;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn ok() -> alpha_check { let _ = dep::api::Same; alpha_check }\npub struct alpha_check;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let same = success(query(root, "dep::api::Same", &["--section", "declaration"]));
+    assert_eq!(paths(&same, "source: ").len(), 1, "{same}");
+    assert!(same.contains("pub enum E"), "{same}");
+
+    let conflict = failure(query(root, "dep::api::V", &["--section", "declaration"]));
+    assert!(conflict.contains("ambiguous"), "{conflict}");
+}
+
+#[test]
+fn inlined_external_module_uses_facade_child_pages_and_matches_runtime_cfg() {
+    // EX-06: Inlined external modules use concrete child pages from the facade's
+    // docs (preserving cfg(not(doc)) runtime items and hidden provider modules).
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"origin\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "origin",
+        "[package]\nname = \"origin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+pub mod nested {
+    #[cfg(doc)] pub struct DocOnly;
+    #[cfg(not(doc))] pub struct Runtime;
+    #[cfg(doc)] pub struct Always { pub doc_only: String }
+    #[cfg(not(doc))] pub struct Always { pub built: u8 }
+    #[cfg(doc)]
+    impl Always {
+        pub fn doc_method(&self) -> &str { &self.doc_only }
+    }
+    #[cfg(not(doc))]
+    impl Always {
+        pub fn built_method(&self) -> u8 { self.built }
+    }
+}
+#[doc(hidden)]
+pub mod hidden_mod {
+    pub struct Secret { pub code: u32 }
+}
+"#,
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\norigin = { path = \"../origin\" }\n",
+        "#[doc(inline)] pub use origin::nested;\n#[doc(inline)] pub use origin::hidden_mod as exposed;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check() -> (dep::nested::Runtime, u8, u32) { let a = dep::nested::Always { built: 7 }; let s = dep::exposed::Secret { code: 42 }; (dep::nested::Runtime, a.built_method(), s.code) }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let structs = success(query(root, "dep::nested", &["--section", "structs"]));
+    assert!(
+        structs.contains("Runtime") && structs.contains("Always") && !structs.contains("DocOnly"),
+        "{structs}"
+    );
+
+    let runtime = success(query(
+        root,
+        "dep::nested::Runtime",
+        &["--section", "declaration"],
+    ));
+    assert!(runtime.contains("pub struct Runtime;"), "{runtime}");
+
+    let always = success(query(
+        root,
+        "dep::nested::Always",
+        &["--section", "declaration"],
+    ));
+    assert!(
+        always.contains("pub built: u8") && !always.contains("doc_only"),
+        "{always}"
+    );
+
+    let built_method = success(query(
+        root,
+        "dep::nested::Always",
+        &["--member", "built_method", "--signatures-only"],
+    ));
+    assert!(
+        built_method.contains("pub fn built_method"),
+        "{built_method}"
+    );
+
+    let doc_method = failure(query(
+        root,
+        "dep::nested::Always",
+        &["--member", "doc_method"],
+    ));
+    assert!(
+        doc_method.contains("member 'doc_method' not found"),
+        "{doc_method}"
+    );
+
+    let doc_only = failure(query(
+        root,
+        "dep::nested::DocOnly",
+        &["--section", "declaration"],
+    ));
+    assert!(doc_only.contains("not found"), "{doc_only}");
+
+    let secret = success(query(
+        root,
+        "dep::exposed::Secret",
+        &["--section", "declaration"],
+    ));
+    assert!(secret.contains("pub code: u32"), "{secret}");
 }

@@ -63,10 +63,26 @@ pub(crate) struct PendingExternal {
     pub(crate) namespaces: u8,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MatchedPage {
+    pub(crate) item: HtmlItem,
+    pub(crate) namespaces: u8,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PrefixCompetition {
+    pub(crate) local_prefix: Vec<MatchedPage>,
+    pub(crate) external_prefixes: Vec<ExternalTarget>,
+    pub(crate) remaining_path: Vec<String>,
+    pub(crate) self_parent: bool,
+    pub(crate) final_namespaces: u8,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LookupOutcome {
-    pub(crate) pages: Vec<(PathBuf, u8)>,
+    pub(crate) pages: Vec<MatchedPage>,
     pub(crate) external: Vec<PendingExternal>,
+    pub(crate) competition: Option<PrefixCompetition>,
     pub(crate) verified_member_owner: bool,
     pub(crate) matched_variant: bool,
 }
@@ -159,7 +175,11 @@ impl<'a> HtmlLookup<'a> {
                 import.full_path()
             ));
         }
-        Ok(outcome.pages.into_iter().map(|(page, _)| page).collect())
+        Ok(outcome
+            .pages
+            .into_iter()
+            .map(|matched| matched.item.page)
+            .collect())
     }
 
     pub(crate) fn find_target(
@@ -170,22 +190,49 @@ impl<'a> HtmlLookup<'a> {
         allowed_namespaces: u8,
         display_path: &str,
     ) -> Result<LookupOutcome, LookupError> {
-        let mut item = HtmlItem::new(self.docs.join(crate_name).join("index.html"));
+        let start = HtmlItem::new(self.docs.join(crate_name).join("index.html"));
+        self.find_target_from(start, path, self_parent, allowed_namespaces, display_path)
+    }
+
+    pub(crate) fn find_target_from(
+        &mut self,
+        start: HtmlItem,
+        path: &[String],
+        self_parent: bool,
+        allowed_namespaces: u8,
+        display_path: &str,
+    ) -> Result<LookupOutcome, LookupError> {
+        let mut item = start;
         if path.is_empty() {
             item = self.follow_redirect(&item)?;
+            if self_parent && !matches!(item.kind(), Some("index" | "enum" | "trait")) {
+                return Err(LookupError::NonOwnerBinding(format!(
+                    "item '{display_path}' cannot be a self import parent; expected a module, enum, or trait"
+                )));
+            }
             let ns = allowed_namespaces & 1;
+            let matched_variant = item.kind() == Some("variant");
             let pages = if ns != 0 {
-                vec![(item.page, ns)]
+                vec![MatchedPage {
+                    item,
+                    namespaces: ns,
+                }]
             } else {
                 Vec::new()
             };
             return Ok(LookupOutcome {
                 pages,
                 external: Vec::new(),
+                competition: None,
                 verified_member_owner: false,
-                matched_variant: false,
+                matched_variant,
             });
         }
+        let mut inlined_origin = if item.fragment.is_none() && item.kind() == Some("index") {
+            inlined_external_module(self.docs, self.external_crates, &self.source_context, &item)
+        } else {
+            None
+        };
         let mut external = Vec::new();
         let last = path.len() - 1;
         for (index, segment) in path[..last].iter().enumerate() {
@@ -195,29 +242,60 @@ impl<'a> HtmlLookup<'a> {
                 let message = format!("item '{display_path}' has no rustdoc HTML page");
                 return Err(LookupError::NonOwnerBinding(message));
             }
-            let candidates = self.candidates(&item, name.as_ref(), 1)?;
-            for (target, _) in candidates.external {
-                let mut next_path = target.path;
-                next_path.extend_from_slice(&path[index + 1..]);
-                external.push(PendingExternal {
-                    unit: target.unit,
-                    path: next_path,
-                    self_parent,
-                    namespaces: allowed_namespaces,
-                });
-            }
-            match candidates.local.as_slice() {
-                [(next, _)] => {
-                    let next = self.follow_redirect(next)?;
-                    if let Some((unit, mut target_path)) = inlined_external_module(
-                        self.docs,
-                        self.external_crates,
-                        &self.source_context,
-                        &next,
-                    ) {
-                        target_path.extend_from_slice(&path[index + 1..]);
+            if let Some((origin_unit, origin_path)) = &inlined_origin {
+                let (has_nonlocal_reexport, has_nonlocal_glob) =
+                    self.inlined_page_delegation_info(&item, name.as_ref(), 1)?;
+                if has_nonlocal_reexport {
+                    let mut target_path = origin_path.clone();
+                    target_path.extend_from_slice(&path[index..]);
+                    external.push(PendingExternal {
+                        unit: origin_unit.clone(),
+                        path: target_path,
+                        self_parent,
+                        namespaces: allowed_namespaces,
+                    });
+                    return Ok(LookupOutcome {
+                        pages: Vec::new(),
+                        external,
+                        competition: None,
+                        verified_member_owner: false,
+                        matched_variant: false,
+                    });
+                }
+                let local_candidates = self.candidates(&item, name.as_ref(), 1);
+                match local_candidates {
+                    Ok(candidates)
+                        if !candidates.local.is_empty() || !candidates.external.is_empty() =>
+                    {
+                        if let Some(outcome) = self.advance_intermediate(
+                            candidates,
+                            &mut item,
+                            &mut inlined_origin,
+                            name.as_ref(),
+                            &path[index + 1..],
+                            self_parent,
+                            allowed_namespaces,
+                            display_path,
+                            &mut external,
+                        )? {
+                            return Ok(outcome);
+                        }
+                        continue;
+                    }
+                    Ok(_) if !has_nonlocal_glob => {
+                        return Ok(LookupOutcome {
+                            pages: Vec::new(),
+                            external,
+                            competition: None,
+                            verified_member_owner: false,
+                            matched_variant: false,
+                        });
+                    }
+                    Ok(_) => {
+                        let mut target_path = origin_path.clone();
+                        target_path.extend_from_slice(&path[index..]);
                         external.push(PendingExternal {
-                            unit,
+                            unit: origin_unit.clone(),
                             path: target_path,
                             self_parent,
                             namespaces: allowed_namespaces,
@@ -225,25 +303,48 @@ impl<'a> HtmlLookup<'a> {
                         return Ok(LookupOutcome {
                             pages: Vec::new(),
                             external,
+                            competition: None,
                             verified_member_owner: false,
                             matched_variant: false,
                         });
                     }
-                    item = next;
+                    Err(LookupError::Other(message))
+                        if has_nonlocal_glob
+                            || message.contains("has no link")
+                            || message.contains("is unavailable") =>
+                    {
+                        let mut target_path = origin_path.clone();
+                        target_path.extend_from_slice(&path[index..]);
+                        external.push(PendingExternal {
+                            unit: origin_unit.clone(),
+                            path: target_path,
+                            self_parent,
+                            namespaces: allowed_namespaces,
+                        });
+                        return Ok(LookupOutcome {
+                            pages: Vec::new(),
+                            external,
+                            competition: None,
+                            verified_member_owner: false,
+                            matched_variant: false,
+                        });
+                    }
+                    Err(error) => return Err(error),
                 }
-                [] => {
-                    return Ok(LookupOutcome {
-                        pages: Vec::new(),
-                        external,
-                        verified_member_owner: false,
-                        matched_variant: false,
-                    });
-                }
-                _ => {
-                    return Err(LookupError::Other(format!(
-                        "ambiguous rustdoc HTML matches for item '{display_path}'; cannot establish one canonical definition"
-                    )));
-                }
+            }
+            let candidates = self.candidates(&item, name.as_ref(), 1)?;
+            if let Some(outcome) = self.advance_intermediate(
+                candidates,
+                &mut item,
+                &mut inlined_origin,
+                name.as_ref(),
+                &path[index + 1..],
+                self_parent,
+                allowed_namespaces,
+                display_path,
+                &mut external,
+            )? {
+                return Ok(outcome);
             }
         }
         item = self.follow_redirect(&item)?;
@@ -258,7 +359,7 @@ impl<'a> HtmlLookup<'a> {
             {
                 return Err(LookupError::NoMemberPage(message));
             }
-            return Err(LookupError::Other(message));
+            return Err(LookupError::NonOwnerBinding(message));
         }
         let terminal_ns = if self_parent {
             allowed_namespaces & 1
@@ -269,12 +370,68 @@ impl<'a> HtmlLookup<'a> {
             return Ok(LookupOutcome {
                 pages: Vec::new(),
                 external,
+                competition: None,
                 verified_member_owner: false,
                 matched_variant: false,
             });
         }
         let terminal = identifier_key(&path[last]);
-        let candidates = self.candidates(&item, terminal.as_ref(), terminal_ns)?;
+        if let Some((origin_unit, origin_path)) = &inlined_origin {
+            let (has_nonlocal_reexport, has_nonlocal_glob) =
+                self.inlined_page_delegation_info(&item, terminal.as_ref(), terminal_ns)?;
+            if has_nonlocal_reexport || has_nonlocal_glob {
+                let (pages, local_ns, matched_variant) = self.direct_local_terminal_pages(
+                    &item,
+                    terminal.as_ref(),
+                    terminal_ns,
+                    self_parent,
+                    display_path,
+                )?;
+                let remaining_ns = terminal_ns & !local_ns;
+                if remaining_ns != 0 {
+                    let mut target_path = origin_path.clone();
+                    target_path.push(path[last].clone());
+                    external.push(PendingExternal {
+                        unit: origin_unit.clone(),
+                        path: target_path,
+                        self_parent,
+                        namespaces: remaining_ns,
+                    });
+                }
+                return Ok(LookupOutcome {
+                    pages,
+                    external,
+                    competition: None,
+                    verified_member_owner: false,
+                    matched_variant,
+                });
+            }
+        }
+        let candidates = match self.candidates(&item, terminal.as_ref(), terminal_ns) {
+            Ok(candidates) => candidates,
+            Err(LookupError::Other(message))
+                if inlined_origin.is_some()
+                    && (message.contains("has no link") || message.contains("is unavailable")) =>
+            {
+                let (origin_unit, origin_path) = inlined_origin.expect("checked is_some");
+                let mut target_path = origin_path;
+                target_path.push(path[last].clone());
+                external.push(PendingExternal {
+                    unit: origin_unit,
+                    path: target_path,
+                    self_parent,
+                    namespaces: terminal_ns,
+                });
+                return Ok(LookupOutcome {
+                    pages: Vec::new(),
+                    external,
+                    competition: None,
+                    verified_member_owner: false,
+                    matched_variant: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         for (target, ns) in candidates.external {
             let next_ns = ns & terminal_ns;
             if next_ns != 0 {
@@ -286,7 +443,7 @@ impl<'a> HtmlLookup<'a> {
                 });
             }
         }
-        let mut pages: Vec<(PathBuf, u8)> = Vec::with_capacity(candidates.local.len());
+        let mut pages: Vec<MatchedPage> = Vec::with_capacity(candidates.local.len());
         let mut matched_variant = false;
         for (candidate, ns) in candidates.local {
             let active_ns = ns & terminal_ns;
@@ -295,17 +452,20 @@ impl<'a> HtmlLookup<'a> {
             }
             let candidate = self.follow_redirect(&candidate)?;
             if self_parent && !matches!(candidate.kind(), Some("index" | "enum" | "trait")) {
-                return Err(LookupError::Other(format!(
+                return Err(LookupError::NonOwnerBinding(format!(
                     "item '{display_path}' cannot be a self import parent; expected a module, enum, or trait"
                 )));
             }
             if candidate.kind() == Some("variant") {
                 matched_variant = true;
             }
-            if let Some(existing) = pages.iter_mut().find(|(page, _)| page == &candidate.page) {
-                existing.1 |= active_ns;
+            if let Some(existing) = pages.iter_mut().find(|entry| entry.item == candidate) {
+                existing.namespaces |= active_ns;
             } else {
-                pages.push((candidate.page, active_ns));
+                pages.push(MatchedPage {
+                    item: candidate,
+                    namespaces: active_ns,
+                });
             }
         }
         let verified_member_owner =
@@ -313,9 +473,270 @@ impl<'a> HtmlLookup<'a> {
         Ok(LookupOutcome {
             pages,
             external,
+            competition: None,
             verified_member_owner,
             matched_variant,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_intermediate(
+        &mut self,
+        candidates: CandidateSet,
+        item: &mut HtmlItem,
+        inlined_origin: &mut Option<(UnitKey, Vec<String>)>,
+        name: &str,
+        remaining_path: &[String],
+        self_parent: bool,
+        allowed_namespaces: u8,
+        display_path: &str,
+        external: &mut Vec<PendingExternal>,
+    ) -> Result<Option<LookupOutcome>, LookupError> {
+        let total = candidates.local.len() + candidates.external.len();
+        if total == 0 {
+            return Ok(Some(LookupOutcome {
+                pages: Vec::new(),
+                external: std::mem::take(external),
+                competition: None,
+                verified_member_owner: false,
+                matched_variant: false,
+            }));
+        }
+        if candidates.local.len() > 1 {
+            return Err(LookupError::Other(format!(
+                "ambiguous rustdoc HTML matches for item '{display_path}'; cannot establish one canonical definition"
+            )));
+        }
+        if total > 1 {
+            let mut local_prefix = Vec::new();
+            let mut external_prefixes = Vec::new();
+            if let [(next, _)] = candidates.local.as_slice() {
+                let next = self.follow_redirect(next)?;
+                if let Some((unit, target_path)) = inlined_external_module(
+                    self.docs,
+                    self.external_crates,
+                    &self.source_context,
+                    &next,
+                ) {
+                    if candidates
+                        .external
+                        .iter()
+                        .all(|(target, _)| target.unit == unit && target.path == target_path)
+                    {
+                        *inlined_origin = Some((unit, target_path));
+                        *item = next;
+                        return Ok(None);
+                    }
+                    external_prefixes.push(ExternalTarget {
+                        unit,
+                        path: target_path,
+                    });
+                } else {
+                    local_prefix.push(MatchedPage {
+                        item: next,
+                        namespaces: 1,
+                    });
+                }
+            }
+            for (target, _) in candidates.external {
+                if !external_prefixes.contains(&target) {
+                    external_prefixes.push(target);
+                }
+            }
+            return Ok(Some(LookupOutcome {
+                pages: Vec::new(),
+                external: std::mem::take(external),
+                competition: Some(PrefixCompetition {
+                    local_prefix,
+                    external_prefixes,
+                    remaining_path: remaining_path.to_vec(),
+                    self_parent,
+                    final_namespaces: allowed_namespaces,
+                }),
+                verified_member_owner: false,
+                matched_variant: false,
+            }));
+        }
+        if let [(target, _)] = candidates.external.as_slice() {
+            let mut next_path = target.path.clone();
+            next_path.extend_from_slice(remaining_path);
+            external.push(PendingExternal {
+                unit: target.unit.clone(),
+                path: next_path,
+                self_parent,
+                namespaces: allowed_namespaces,
+            });
+            return Ok(Some(LookupOutcome {
+                pages: Vec::new(),
+                external: std::mem::take(external),
+                competition: None,
+                verified_member_owner: false,
+                matched_variant: false,
+            }));
+        }
+        let next = self.follow_redirect(&candidates.local[0].0)?;
+        if let Some((unit, target_path)) =
+            inlined_external_module(self.docs, self.external_crates, &self.source_context, &next)
+        {
+            *inlined_origin = Some((unit, target_path));
+        } else if let Some((_, origin_path)) = inlined_origin {
+            if next.kind() == Some("index") {
+                origin_path.push(name.to_string());
+            } else {
+                *inlined_origin = None;
+            }
+        }
+        *item = next;
+        Ok(None)
+    }
+
+    fn inlined_page_delegation_info(
+        &mut self,
+        item: &HtmlItem,
+        name: &str,
+        namespaces: u8,
+    ) -> Result<(bool, bool), LookupError> {
+        let page = self.page(&item.page)?;
+        let reexport_id = format!("reexport.{name}");
+        let has_nonlocal_reexport = page.reexports.iter().any(|reexport| {
+            let matches_id = reexport.id == reexport_id
+                || reexport
+                    .id
+                    .strip_prefix(&format!("{reexport_id}-"))
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    });
+            if !matches_id {
+                return false;
+            }
+            match reexport.href.as_deref() {
+                None => true,
+                Some(href) if is_external_url(href) => {
+                    let kind = page_kind(Path::new(href.split('#').next().unwrap_or(href)));
+                    kind.is_none_or(|kind| {
+                        let kind_ns = if kind == "struct" {
+                            1 | 2
+                        } else {
+                            kind_namespace(kind)
+                        };
+                        kind_ns & namespaces != 0
+                    })
+                }
+                Some(_) => false,
+            }
+        });
+        let has_nonlocal_glob = page
+            .globs
+            .iter()
+            .any(|glob| glob.as_deref().is_none_or(is_external_url));
+        Ok((has_nonlocal_reexport, has_nonlocal_glob))
+    }
+
+    fn direct_local_terminal_pages(
+        &mut self,
+        item: &HtmlItem,
+        name: &str,
+        terminal_ns: u8,
+        self_parent: bool,
+        display_path: &str,
+    ) -> Result<(Vec<MatchedPage>, u8, bool), LookupError> {
+        let directory = item.page.parent().expect("page has a parent");
+        let page = self.page(&item.page)?;
+        let mut raw = Vec::new();
+        if terminal_ns & 1 != 0 {
+            let module = format!("{name}/index.html");
+            if page.links.contains_key(&module) {
+                let candidate = directory.join(&module);
+                if !candidate.is_file() {
+                    return Err(LookupError::MissingCachedPage(candidate));
+                }
+                raw.push(HtmlItem::new(candidate));
+            }
+        }
+        for kind in [
+            "struct",
+            "enum",
+            "union",
+            "trait",
+            "type",
+            "traitalias",
+            "fn",
+            "constant",
+            "static",
+            "macro",
+            "attr",
+            "derive",
+            "primitive",
+        ] {
+            let kind_ns = if kind == "struct" {
+                1 | 2
+            } else {
+                kind_namespace(kind)
+            };
+            if kind_ns & terminal_ns == 0 {
+                continue;
+            }
+            let file = format!("{kind}.{name}.html");
+            if page.links.contains_key(&file) {
+                let candidate = directory.join(&file);
+                if !candidate.is_file() {
+                    return Err(LookupError::MissingCachedPage(candidate));
+                }
+                raw.push(HtmlItem::new(candidate));
+            }
+        }
+        let reexport_id = format!("reexport.{name}");
+        for reexport in &page.reexports {
+            let matches_id = reexport.id == reexport_id
+                || reexport
+                    .id
+                    .strip_prefix(&format!("{reexport_id}-"))
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    });
+            if !matches_id {
+                continue;
+            }
+            if let Some(href) = reexport.href.as_deref()
+                && !is_external_url(href)
+            {
+                raw.push(self.resolve_local_link(directory, href)?);
+            }
+        }
+        let mut pages: Vec<MatchedPage> = Vec::new();
+        let mut covered_ns = 0u8;
+        let mut matched_variant = false;
+        for candidate in raw {
+            let candidate = self.follow_redirect(&candidate)?;
+            let item_ns = if matches!(candidate.kind(), Some("struct" | "variant")) {
+                let decl = self.item_decl(&candidate.page)?;
+                item_namespaces(&candidate, decl.as_deref().unwrap_or_default())?
+            } else {
+                item_namespaces(&candidate, "")?
+            };
+            let active_ns = item_ns & terminal_ns;
+            if active_ns == 0 {
+                continue;
+            }
+            if self_parent && !matches!(candidate.kind(), Some("index" | "enum" | "trait")) {
+                return Err(LookupError::NonOwnerBinding(format!(
+                    "item '{display_path}' cannot be a self import parent; expected a module, enum, or trait"
+                )));
+            }
+            if candidate.kind() == Some("variant") {
+                matched_variant = true;
+            }
+            covered_ns |= active_ns;
+            if let Some(existing) = pages.iter_mut().find(|entry| entry.item == candidate) {
+                existing.namespaces |= active_ns;
+            } else {
+                pages.push(MatchedPage {
+                    item: candidate,
+                    namespaces: active_ns,
+                });
+            }
+        }
+        Ok((pages, covered_ns, matched_variant))
     }
 
     fn resolve_local_link(&self, directory: &Path, href: &str) -> Result<HtmlItem, LookupError> {
