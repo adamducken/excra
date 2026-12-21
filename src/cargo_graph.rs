@@ -964,6 +964,10 @@ impl FeatureGraph {
         self.root.1
     }
 
+    pub(crate) fn unit_features(&self, key: &UnitKey) -> Option<&[String]> {
+        self.units.get(key).map(|unit| unit.features.as_slice())
+    }
+
     pub(crate) fn direct_dependency(
         &self,
         package: &PackageId,

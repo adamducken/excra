@@ -33,7 +33,7 @@ excra 'jiff::Timestamp' --member from_second --member as_second
 excra 'pretty_assertions::StrComparison' --include-dev --member new
 ```
 
-- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
+- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections, active dependency/provider features, and bounded declared inactive feature candidates if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
 
 Filter stdout along official `rustdoc` HTML section boundaries while keeping full
 Markdown cached on disk:
@@ -83,10 +83,13 @@ are supported.
 ## Read the result
 
 The report contains the resolved version, selected package, dependency context,
-root feature selection, `source:` HTML path, `markdown:` path, and converted
-Markdown. Read signatures, docs, fields, variants, methods, and implementations
-from that page. Markdown preserves relative links to generated HTML and source
-pages.
+root feature selection, resolved `dependency features:` (and `provider features:`
+when resolved via an external re-export), `source:` HTML path, `markdown:` path,
+and converted Markdown. Read signatures, docs, fields, variants, methods, and
+implementations from that page. Markdown preserves relative links to generated
+HTML and source pages. On item or member misses, excra prints active features
+and a bounded list of declared inactive features as candidates (never claiming a
+specific `cfg` gate without evidence or silently enabling features).
 
 Excra generates complete rustdoc HTML for each requested crate and converts the
 requested API pages to Markdown on demand (pass `--all-markdown` to convert
@@ -111,7 +114,8 @@ unchanged Markdown. Cargo progress appears on stderr.
 
 - Query direct external dependencies. Pure glob imports, local paths, and
   `std`/`core`/`alloc` are unsupported.
-- Public pages follow rustdoc semantics, including `cfg(doc)`; output is not
+- Public pages follow rustdoc semantics, including `cfg(doc)`—rustdoc may
+  include items gated by `cfg(doc)` that ordinary builds exclude; output is not
   checked against a separate compiler expansion.
 - Hidden items without public HTML pages are unavailable. Enum variants share
   their parent enum's Markdown.

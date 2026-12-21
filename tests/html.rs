@@ -7362,8 +7362,11 @@ pub mod Flip {
         &["--include-build", "--member", "open,close"],
     ));
     assert!(
-        split.contains("normal: missing 'close' (searched: implementations)")
-            && split.contains("build: missing 'open' (searched: required-methods)"),
+        split.contains(
+            "normal: missing 'close' (searched: implementations; dep 0.1.0 active features: normal; inactive feature candidates: build)"
+        ) && split.contains(
+            "build: missing 'open' (searched: required-methods; dep 0.1.0 active features: build; inactive feature candidates: normal)"
+        ),
         "{split}"
     );
 
@@ -8775,4 +8778,284 @@ pub use nested::Inner as Reexported;
     let nested_md = fs::read_to_string(paths(&nested_sig, "markdown: ").remove(0)).unwrap();
     assert!(nested_md.contains("Nested function prose"), "{nested_md}");
     assert!(nested_md.contains("Nested struct prose"), "{nested_md}");
+}
+
+#[test]
+fn reports_active_dependency_features_and_inactive_candidates_across_reexports_and_contexts() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["app"]
+exclude = ["uw-crate", "facade", "inner", "shared"]
+resolver = "3"
+"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+uw = { package = "uw-crate", path = "../uw-crate", optional = true, default-features = false }
+facade = { path = "../facade", default-features = false, features = ["front"] }
+shared = { path = "../shared", default-features = false, features = ["target_only"] }
+[build-dependencies]
+shared = { path = "../shared", default-features = false, features = ["host_only"] }
+[features]
+default = []
+grid_table = ["dep:uw"]
+"#,
+        "",
+    );
+    member(
+        root,
+        "uw-crate",
+        r#"
+[package]
+name = "uw-crate"
+version = "0.2.3"
+edition = "2024"
+[features]
+default = ["cjk"]
+cjk = []
+no_std = []
+_internal = []
+rustc-dep-of-std = []
+"#,
+        r#"
+pub trait WidthChar {
+    fn width(self) -> Option<usize>;
+    #[cfg(feature = "cjk")]
+    fn width_cjk(self) -> Option<usize>;
+}
+#[cfg(feature = "cjk")]
+pub struct CjkTable;
+"#,
+    );
+    member(
+        root,
+        "facade",
+        r#"
+[package]
+name = "facade"
+version = "1.0.0"
+edition = "2024"
+[dependencies]
+inner = { path = "../inner", default-features = false, features = ["core_api"] }
+[features]
+default = []
+front = []
+full = ["inner/extra_api"]
+"#,
+        r#"
+#[doc(no_inline)]
+pub use inner::Widget;
+#[doc(no_inline)]
+pub use inner::sub as inner_sub;
+"#,
+    );
+    member(
+        root,
+        "inner",
+        r#"
+[package]
+name = "inner"
+version = "0.2.0"
+edition = "2024"
+[features]
+default = []
+core_api = []
+extra_api = []
+"#,
+        r#"
+pub struct Widget;
+impl Widget {
+    #[cfg(feature = "core_api")]
+    pub fn base(&self) -> usize { 1 }
+    #[cfg(feature = "extra_api")]
+    pub fn extra(&self) -> usize { 2 }
+}
+pub mod sub {
+    #[cfg(feature = "extra_api")]
+    pub struct OnlyExtra;
+}
+"#,
+    );
+    member(
+        root,
+        "shared",
+        r#"
+[package]
+name = "shared"
+version = "0.3.0"
+edition = "2024"
+[features]
+default = []
+target_only = []
+host_only = []
+"#,
+        r#"
+pub struct DualUnit;
+impl DualUnit {
+    pub fn common(&self) -> usize { 0 }
+    #[cfg(feature = "target_only")]
+    pub fn only_target(&self) {}
+    #[cfg(feature = "host_only")]
+    pub fn only_host(&self) {}
+}
+"#,
+    );
+    // Generate Cargo.lock.
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // 1. Optional dep with default-features = false: missing method under --features grid_table
+    // and --all-features explains active=(none) and lists bounded inactive candidates with public first.
+    for flags in [
+        &["--features", "grid_table", "--member", "width_cjk"][..],
+        &["--all-features", "--member", "width_cjk"][..],
+    ] {
+        let err = failure(query(root, "uw::WidthChar", flags));
+        assert!(
+            err.contains("member 'width_cjk' not found on 'uw::WidthChar'")
+                && err.contains("searched: required-methods")
+                && err.contains("uw-crate 0.2.3 active features: (none)")
+                && err.contains(
+                    "inactive feature candidates: cjk, default, no_std, _internal, rustc-dep-of-std"
+                ),
+            "{err}"
+        );
+    }
+
+    // Enabling uw/cjk makes width_cjk resolve and prints active dependency feature `cjk`.
+    let on = success(query(
+        root,
+        "uw::WidthChar",
+        &[
+            "--features",
+            "grid_table,uw/cjk",
+            "--member",
+            "width_cjk",
+            "--signatures-only",
+        ],
+    ));
+    assert!(on.contains("dependency features: cjk\n"), "{on}");
+    assert!(!on.contains("provider features:"), "{on}");
+    assert!(on.contains("fn width_cjk(self) -> Option<usize>"), "{on}");
+
+    // Non-member section query also reports active dependency features.
+    let section_off = success(query(
+        root,
+        "uw::WidthChar",
+        &[
+            "--features",
+            "grid_table",
+            "--section",
+            "required",
+            "--signatures-only",
+        ],
+    ));
+    assert!(
+        section_off.contains("dependency features: (none)\n"),
+        "{section_off}"
+    );
+
+    // Whole-item miss under inactive feature reports active features and inactive candidates.
+    let item_miss = failure(query(root, "uw::CjkTable", &["--features", "grid_table"]));
+    assert!(
+        item_miss.contains("item 'uw::CjkTable' not found in rustdoc HTML")
+            && item_miss.contains("uw-crate 0.2.3 active features: (none)")
+            && item_miss.contains("inactive feature candidates: cjk, default, no_std"),
+        "{item_miss}"
+    );
+    let item_on = success(query(
+        root,
+        "uw::CjkTable",
+        &[
+            "--features",
+            "grid_table,uw/cjk",
+            "--section",
+            "declaration",
+        ],
+    ));
+    assert!(item_on.contains("dependency features: cjk\n"), "{item_on}");
+
+    // 2. External re-export distinguishes direct dependency (`facade`) from page provider (`inner`).
+    let reexport_hit = success(query(
+        root,
+        "facade::Widget",
+        &["--member", "base", "--signatures-only"],
+    ));
+    assert!(
+        reexport_hit.contains("re-exported from: inner 0.2.0\n")
+            && reexport_hit.contains("dependency features: front\n")
+            && reexport_hit.contains("provider features: core_api\n"),
+        "{reexport_hit}"
+    );
+    let reexport_member_miss = failure(query(root, "facade::Widget", &["--member", "extra"]));
+    assert!(
+        reexport_member_miss.contains("provider inner 0.2.0 active features: core_api; inactive feature candidates: default, extra_api")
+            && reexport_member_miss.contains("direct dependency facade 1.0.0 active features: front; inactive feature candidates: default, full"),
+        "{reexport_member_miss}"
+    );
+    let reexport_item_miss = failure(query(root, "facade::inner_sub::OnlyExtra", &[]));
+    assert!(
+        reexport_item_miss.contains("item 'facade::inner_sub::OnlyExtra' not found in rustdoc HTML")
+            && reexport_item_miss.contains("provider inner 0.2.0 active features: core_api; inactive feature candidates: default, extra_api")
+            && reexport_item_miss.contains("direct dependency facade 1.0.0 active features: front; inactive feature candidates: default, full"),
+        "{reexport_item_miss}"
+    );
+    let reexport_full_hit = success(query(
+        root,
+        "facade::Widget",
+        &[
+            "--features",
+            "facade/full",
+            "--member",
+            "extra",
+            "--signatures-only",
+        ],
+    ));
+    assert!(
+        reexport_full_hit.contains("dependency features: front, full\n")
+            && reexport_full_hit.contains("provider features: core_api, extra_api\n"),
+        "{reexport_full_hit}"
+    );
+
+    // 3. Host vs target units of the same dependency report distinct active/inactive features.
+    let split_hit = success(query(
+        root,
+        "shared::DualUnit",
+        &["--include-build", "--member", "common", "--signatures-only"],
+    ));
+    assert!(
+        split_hit.contains(
+            "dependency: normal\nroot features: default\ndependency features: target_only\n"
+        ) && split_hit.contains(
+            "dependency: build\nroot features: default\ndependency features: host_only\n"
+        ),
+        "{split_hit}"
+    );
+    let split_miss = failure(query(
+        root,
+        "shared::DualUnit",
+        &["--include-build", "--member", "neither"],
+    ));
+    assert!(
+        split_miss.contains("normal: missing 'neither' (searched: implementations; shared 0.3.0 active features: target_only; inactive feature candidates: default, host_only)")
+            && split_miss.contains("build: missing 'neither' (searched: implementations; shared 0.3.0 active features: host_only; inactive feature candidates: default, target_only)"),
+        "{split_miss}"
+    );
 }

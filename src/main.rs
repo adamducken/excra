@@ -6,11 +6,11 @@ mod resolver;
 mod rustdoc_html;
 mod sections;
 
-use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, PackageId};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
 use cli::{Consumer, FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, MetadataIndex, ResolvedDependency, package_spec, select_package};
 use sections::{Section, SectionFilter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -302,7 +302,7 @@ fn run() -> Result<(), String> {
         matched_members: Vec<String>,
         searched_sections: Vec<Section>,
         namespaces: u8,
-        package_id: PackageId,
+        unit: cargo_graph::UnitKey,
     }
     struct PendingLookup {
         query_index: usize,
@@ -325,6 +325,8 @@ fn run() -> Result<(), String> {
     let mut import_matched = vec![false; imports.len()];
     let mut import_verified_owner = vec![false; imports.len()];
     let mut import_deferred_miss: Vec<Option<DeferredLookupMiss>> = vec![None; imports.len()];
+    let mut import_miss_contexts: Vec<Vec<ItemMissContext>> =
+        (0..imports.len()).map(|_| Vec::new()).collect();
     let mut any_complete_member_owner = false;
     let mut incomplete_member_matches: Vec<IncompleteMemberMatch> = Vec::new();
     let mut reports = Vec::new();
@@ -399,6 +401,7 @@ fn run() -> Result<(), String> {
                     batch_external,
                     batch_verified_owners,
                     batch_deferred_misses,
+                    batch_miss_units,
                 ) = loop {
                     let mut lookup = docs.lookup();
                     let mut resolved_local = Vec::with_capacity(batch.len());
@@ -406,6 +409,7 @@ fn run() -> Result<(), String> {
                     let mut batch_external = Vec::new();
                     let mut batch_verified_owners = Vec::new();
                     let mut batch_deferred_misses = Vec::new();
+                    let mut batch_miss_units = Vec::new();
                     let mut missing_cached = None;
                     for item in &batch {
                         let import_index = group[item.query_index].0;
@@ -447,6 +451,12 @@ fn run() -> Result<(), String> {
                         }
                         if outcome.verified_member_owner {
                             batch_verified_owners.push(import_index);
+                        }
+                        if outcome.pages.is_empty()
+                            && outcome.external.is_empty()
+                            && !outcome.verified_member_owner
+                        {
+                            batch_miss_units.push((import_index, item.query_index, unit.clone()));
                         }
                         for (page, _) in &outcome.pages {
                             pages.push(page.clone());
@@ -501,6 +511,7 @@ fn run() -> Result<(), String> {
                         batch_external,
                         batch_verified_owners,
                         batch_deferred_misses,
+                        batch_miss_units,
                     );
                 };
                 for import_index in batch_verified_owners {
@@ -510,6 +521,22 @@ fn run() -> Result<(), String> {
                     let slot = &mut import_deferred_miss[import_index];
                     if matches!(slot, None | Some(DeferredLookupMiss::NonOwner(_))) {
                         *slot = Some(deferred);
+                    }
+                }
+                for (import_index, query_index, provider_unit) in batch_miss_units {
+                    let (_, _, dependency, direct_unit) = &group[query_index];
+                    let context = dependency_context_label(dependency);
+                    let list = &mut import_miss_contexts[import_index];
+                    if !list.iter().any(|existing| {
+                        existing.context == context
+                            && existing.direct_unit == *direct_unit
+                            && existing.provider_unit == provider_unit
+                    }) {
+                        list.push(ItemMissContext {
+                            context,
+                            direct_unit: direct_unit.clone(),
+                            provider_unit,
+                        });
                     }
                 }
                 for (query_index, ext, next_ancestors) in batch_external {
@@ -559,14 +586,16 @@ fn run() -> Result<(), String> {
                             matched_members: page_md.matched_members.clone(),
                             searched_sections: page_md.searched_sections.clone(),
                             namespaces,
-                            package_id: package.id.clone(),
+                            unit: unit.clone(),
                         });
                     }
                 }
             }
         }
         let mut reports_for_group = Vec::with_capacity(group.len());
-        for (query_index, (import_index, import, dependency, _)) in group.into_iter().enumerate() {
+        for (query_index, (import_index, import, dependency, direct_unit)) in
+            group.into_iter().enumerate()
+        {
             let mut entries: Vec<ResolvedPage> = Vec::new();
             for entry in results[query_index].drain(..) {
                 if let Some(existing) = entries.iter_mut().find(|item| item.page == entry.page) {
@@ -595,13 +624,9 @@ fn run() -> Result<(), String> {
                     .then_with(|| left.page.cmp(&right.page))
             });
             import_matched[*import_index] = true;
+            let direct_features = unit_feature_summary(&index, &feature_graph, direct_unit);
             if args.section_filter.has_members() {
-                let context_label = dependency
-                    .contexts
-                    .iter()
-                    .map(|context| context.label())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let context_label = dependency_context_label(dependency);
                 let mut complete_entries = Vec::new();
                 for entry in entries {
                     let missing = args
@@ -621,10 +646,19 @@ fn run() -> Result<(), String> {
                         any_complete_member_owner = true;
                         complete_entries.push(entry);
                     } else {
+                        let same_unit = entry.unit == *direct_unit;
+                        let provider_features = if same_unit {
+                            direct_features.clone()
+                        } else {
+                            unit_feature_summary(&index, &feature_graph, &entry.unit)
+                        };
                         incomplete_member_matches.push(IncompleteMemberMatch {
                             context: context_label.clone(),
                             missing,
                             searched_sections: entry.searched_sections,
+                            direct_features: direct_features.clone(),
+                            provider_features,
+                            same_unit,
                         });
                     }
                 }
@@ -635,9 +669,15 @@ fn run() -> Result<(), String> {
             }
             let mut rendered = Vec::with_capacity(entries.len());
             for entry in entries {
-                let resolved_package = (entry.package_id != dependency.package.id)
-                    .then(|| index.package(&entry.package_id))
+                let same_unit = entry.unit == *direct_unit;
+                let resolved_package = (entry.unit.0 != dependency.package.id)
+                    .then(|| index.package(&entry.unit.0))
                     .flatten();
+                let provider_features = if same_unit {
+                    direct_features.clone()
+                } else {
+                    unit_feature_summary(&index, &feature_graph, &entry.unit)
+                };
                 rendered.push(render_report(
                     root,
                     dependency,
@@ -653,6 +693,9 @@ fn run() -> Result<(), String> {
                         included_sections: &entry.included_sections,
                         omitted_sections: &entry.omitted_sections,
                         matched_members: &entry.matched_members,
+                        direct_features: direct_features.as_ref(),
+                        provider_features: provider_features.as_ref(),
+                        same_unit,
                     },
                 )?);
             }
@@ -684,7 +727,28 @@ fn run() -> Result<(), String> {
             {
                 return Err(format!("{message}; {hint}"));
             }
-            return Err(message);
+            let miss_summaries = import_miss_contexts[import_index]
+                .iter()
+                .map(|miss| {
+                    let same_unit = miss.direct_unit == miss.provider_unit;
+                    let direct = unit_feature_summary(&index, &feature_graph, &miss.direct_unit);
+                    let provider = if same_unit {
+                        direct.clone()
+                    } else {
+                        unit_feature_summary(&index, &feature_graph, &miss.provider_unit)
+                    };
+                    ItemMissSummary {
+                        context: miss.context.clone(),
+                        direct_features: direct,
+                        provider_features: provider,
+                        same_unit,
+                    }
+                })
+                .collect::<Vec<_>>();
+            return Err(format_item_not_found_error(
+                &import.full_path(),
+                &miss_summaries,
+            ));
         }
     }
     if args.section_filter.has_members() && !any_complete_member_owner {
@@ -791,6 +855,152 @@ pub(crate) fn cargo_failure(context: &str, error: &str) -> String {
     format!("{context}: {error}{hint}")
 }
 
+const MAX_ACTIVE_FEATURES_DISPLAY: usize = 24;
+const MAX_INACTIVE_CANDIDATES_DISPLAY: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnitFeatureSummary {
+    package_name: String,
+    package_version: String,
+    host: bool,
+    active: Vec<String>,
+    inactive_candidates: Vec<String>,
+    inactive_omitted: usize,
+}
+
+fn dependency_context_label(dependency: &ResolvedDependency<'_>) -> String {
+    dependency
+        .contexts
+        .iter()
+        .map(|context| context.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn is_internal_feature(name: &str) -> bool {
+    name.starts_with('_') || name == "rustc-dep-of-std"
+}
+
+fn build_unit_feature_summary<'a>(
+    package_name: &str,
+    package_version: &str,
+    host: bool,
+    raw_active: &[String],
+    declared: impl IntoIterator<Item = &'a str>,
+) -> UnitFeatureSummary {
+    let mut active = raw_active.to_vec();
+    active.sort();
+    active.dedup();
+    let active_set: HashSet<&str> = active.iter().map(String::as_str).collect();
+    let mut public_inactive = Vec::new();
+    let mut internal_inactive = Vec::new();
+    for feature in declared {
+        if active_set.contains(feature) {
+            continue;
+        }
+        if is_internal_feature(feature) {
+            internal_inactive.push(feature.to_string());
+        } else {
+            public_inactive.push(feature.to_string());
+        }
+    }
+    public_inactive.sort();
+    public_inactive.dedup();
+    internal_inactive.sort();
+    internal_inactive.dedup();
+    public_inactive.extend(internal_inactive);
+    let total_inactive = public_inactive.len();
+    let inactive_omitted = total_inactive.saturating_sub(MAX_INACTIVE_CANDIDATES_DISPLAY);
+    public_inactive.truncate(MAX_INACTIVE_CANDIDATES_DISPLAY);
+    UnitFeatureSummary {
+        package_name: package_name.to_string(),
+        package_version: package_version.to_string(),
+        host,
+        active,
+        inactive_candidates: public_inactive,
+        inactive_omitted,
+    }
+}
+
+fn unit_feature_summary(
+    index: &MetadataIndex<'_>,
+    feature_graph: &cargo_graph::FeatureGraph,
+    unit: &cargo_graph::UnitKey,
+) -> Option<UnitFeatureSummary> {
+    let package = index.package(&unit.0)?;
+    let active = feature_graph.unit_features(unit)?;
+    Some(build_unit_feature_summary(
+        package.name.as_str(),
+        &package.version.to_string(),
+        unit.1,
+        active,
+        package.features.keys().map(String::as_str),
+    ))
+}
+
+fn format_feature_list(features: &[String], cap: usize, extra_omitted: usize) -> String {
+    if features.is_empty() {
+        return "(none)".to_string();
+    }
+    let shown = features.len().min(cap);
+    let omitted = features.len().saturating_sub(cap) + extra_omitted;
+    let mut out = features[..shown].join(", ");
+    if omitted > 0 {
+        out.push_str(&format!(" (+{omitted} more)"));
+    }
+    out
+}
+
+fn format_single_unit_miss(prefix: &str, unit: &UnitFeatureSummary, show_host: bool) -> String {
+    let host_suffix = if show_host {
+        if unit.host { " (host)" } else { " (target)" }
+    } else {
+        ""
+    };
+    let active = format_feature_list(&unit.active, MAX_ACTIVE_FEATURES_DISPLAY, 0);
+    if unit.inactive_candidates.is_empty() {
+        format!(
+            "{prefix}{} {}{host_suffix} active features: {active}",
+            unit.package_name, unit.package_version
+        )
+    } else {
+        let inactive = format_feature_list(
+            &unit.inactive_candidates,
+            MAX_INACTIVE_CANDIDATES_DISPLAY,
+            unit.inactive_omitted,
+        );
+        format!(
+            "{prefix}{} {}{host_suffix} active features: {active}; inactive feature candidates: {inactive}",
+            unit.package_name, unit.package_version
+        )
+    }
+}
+
+fn format_unit_miss_features(
+    direct: Option<&UnitFeatureSummary>,
+    provider: Option<&UnitFeatureSummary>,
+    same_unit: bool,
+) -> Option<String> {
+    if same_unit {
+        return direct
+            .or(provider)
+            .map(|unit| format_single_unit_miss("", unit, false));
+    }
+    let show_host = direct.zip(provider).is_some_and(|(d, p)| d.host != p.host);
+    let mut parts = Vec::new();
+    if let Some(provider) = provider {
+        parts.push(format_single_unit_miss("provider ", provider, show_host));
+    }
+    if let Some(direct) = direct {
+        parts.push(format_single_unit_miss(
+            "direct dependency ",
+            direct,
+            show_host,
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 struct ReportPage<'a> {
     page: &'a Path,
     markdown: &'a Path,
@@ -799,12 +1009,31 @@ struct ReportPage<'a> {
     included_sections: &'a [Section],
     omitted_sections: &'a [Section],
     matched_members: &'a [String],
+    direct_features: Option<&'a UnitFeatureSummary>,
+    provider_features: Option<&'a UnitFeatureSummary>,
+    same_unit: bool,
 }
 
 struct IncompleteMemberMatch {
     context: String,
     missing: Vec<String>,
     searched_sections: Vec<Section>,
+    direct_features: Option<UnitFeatureSummary>,
+    provider_features: Option<UnitFeatureSummary>,
+    same_unit: bool,
+}
+
+struct ItemMissContext {
+    context: String,
+    direct_unit: cargo_graph::UnitKey,
+    provider_unit: cargo_graph::UnitKey,
+}
+
+struct ItemMissSummary {
+    context: String,
+    direct_features: Option<UnitFeatureSummary>,
+    provider_features: Option<UnitFeatureSummary>,
+    same_unit: bool,
 }
 
 fn shell_quote(value: &str) -> String {
@@ -880,10 +1109,44 @@ fn format_searched_scope(searched_sections: &[Section]) -> String {
     }
 }
 
+fn format_item_not_found_error(path: &str, misses: &[ItemMissSummary]) -> String {
+    let base = format!("item '{path}' not found in rustdoc HTML");
+    if misses.is_empty() {
+        return base;
+    }
+    if let [single] = misses {
+        return match format_unit_miss_features(
+            single.direct_features.as_ref(),
+            single.provider_features.as_ref(),
+            single.same_unit,
+        ) {
+            Some(features) => format!("{base} ({features})"),
+            None => base,
+        };
+    }
+    let details = misses
+        .iter()
+        .filter_map(|entry| {
+            format_unit_miss_features(
+                entry.direct_features.as_ref(),
+                entry.provider_features.as_ref(),
+                entry.same_unit,
+            )
+            .map(|features| format!("{}: {features}", entry.context))
+        })
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", details.join("; "))
+    }
+}
+
 fn format_missing_members_error(
     owner: &str,
     missing: &[&str],
     searched_sections: &[Section],
+    feature_context: Option<&str>,
 ) -> String {
     let subject = if missing.len() == 1 {
         format!("member '{}'", missing[0])
@@ -896,9 +1159,14 @@ fn format_missing_members_error(
         format!("members {list}")
     };
     let scope = format_searched_scope(searched_sections);
-    format!(
-        "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched)"
-    )
+    match feature_context {
+        Some(features) => format!(
+            "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched; {features})"
+        ),
+        None => format!(
+            "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched)"
+        ),
+    }
 }
 
 fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch]) -> String {
@@ -908,7 +1176,17 @@ fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        return format_missing_members_error(owner, &missing, &single.searched_sections);
+        let features = format_unit_miss_features(
+            single.direct_features.as_ref(),
+            single.provider_features.as_ref(),
+            single.same_unit,
+        );
+        return format_missing_members_error(
+            owner,
+            &missing,
+            &single.searched_sections,
+            features.as_deref(),
+        );
     }
     let details = matches
         .iter()
@@ -919,11 +1197,17 @@ fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch
                 .map(|member| format!("'{member}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "{}: missing {missing} ({})",
-                entry.context,
-                format_searched_scope(&entry.searched_sections)
-            )
+            let scope = format_searched_scope(&entry.searched_sections);
+            match format_unit_miss_features(
+                entry.direct_features.as_ref(),
+                entry.provider_features.as_ref(),
+                entry.same_unit,
+            ) {
+                Some(features) => {
+                    format!("{}: missing {missing} ({scope}; {features})", entry.context)
+                }
+                None => format!("{}: missing {missing} ({scope})", entry.context),
+            }
         })
         .collect::<Vec<_>>()
         .join("; ");
@@ -995,20 +1279,61 @@ fn render_report(
     if doc.content.trim().is_empty() {
         return Err(format!("empty Markdown in {}", doc.markdown.display()));
     }
-    let contexts = dependency
-        .contexts
-        .iter()
-        .map(|context| context.label())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let contexts = dependency_context_label(dependency);
     let path = if import.self_parent {
         format!("{}::{{self}}", import.full_path())
     } else {
         import.full_path()
     };
+    let host_differs = !doc.same_unit
+        && doc
+            .direct_features
+            .zip(doc.provider_features)
+            .is_some_and(|(direct, provider)| direct.host != provider.host);
     let reexported = resolved_package
-        .map(|pkg| format!("re-exported from: {} {}\n", pkg.name, pkg.version))
+        .map(|pkg| {
+            let host_note = if host_differs {
+                if doc.provider_features.is_some_and(|provider| provider.host) {
+                    " (host)"
+                } else {
+                    " (target)"
+                }
+            } else {
+                ""
+            };
+            format!(
+                "re-exported from: {} {}{host_note}\n",
+                pkg.name, pkg.version
+            )
+        })
         .unwrap_or_default();
+    let mut dep_features = String::new();
+    if let Some(direct) = doc.direct_features {
+        dep_features.push_str("dependency features: ");
+        dep_features.push_str(&format_feature_list(
+            &direct.active,
+            MAX_ACTIVE_FEATURES_DISPLAY,
+            0,
+        ));
+        dep_features.push('\n');
+    }
+    if !doc.same_unit
+        && let Some(provider) = doc.provider_features
+    {
+        let host_label = if host_differs {
+            if provider.host {
+                " (host)"
+            } else {
+                " (target)"
+            }
+        } else {
+            ""
+        };
+        dep_features.push_str(&format!(
+            "provider features{host_label}: {}\n",
+            format_feature_list(&provider.active, MAX_ACTIVE_FEATURES_DISPLAY, 0)
+        ));
+    }
     let section_metadata = if doc.filtered {
         format_section_metadata(
             section_filter,
@@ -1020,7 +1345,7 @@ fn render_report(
         String::new()
     };
     Ok(format!(
-        "crate: {}\nversion: {}\n{reexported}package: {}\ndependency: {contexts}\nroot features: {}\nimport: use {path};\nsource: {}\nmarkdown: {}\n{section_metadata}\n{}",
+        "crate: {}\nversion: {}\n{reexported}package: {}\ndependency: {contexts}\nroot features: {}\n{dep_features}import: use {path};\nsource: {}\nmarkdown: {}\n{section_metadata}\n{}",
         dependency.target.name.replace('-', "_"),
         dependency.package.version,
         root.name,
@@ -1034,8 +1359,10 @@ fn render_report(
 #[cfg(test)]
 mod tests {
     use super::{
-        IncompleteMemberMatch, format_incomplete_members_error, format_missing_members_error,
-        format_section_metadata, member_owner_hint,
+        IncompleteMemberMatch, ItemMissSummary, MAX_ACTIVE_FEATURES_DISPLAY,
+        MAX_INACTIVE_CANDIDATES_DISPLAY, build_unit_feature_summary, format_feature_list,
+        format_incomplete_members_error, format_item_not_found_error, format_missing_members_error,
+        format_section_metadata, format_unit_miss_features, member_owner_hint,
     };
     use crate::cli::{Args, Consumer, FeatureSelection};
     use crate::imports::parse_use_line;
@@ -1163,6 +1490,7 @@ mod tests {
                 "unicode_width::UnicodeWidthChar",
                 &["width_cjk"],
                 &[Section::RequiredMethods],
+                None,
             ),
             "member 'width_cjk' not found on 'unicode_width::UnicodeWidthChar' (searched: required-methods; trait impls, deref targets, and extension traits are not searched)"
         );
@@ -1171,11 +1499,12 @@ mod tests {
                 "jiff::Timestamp",
                 &["foo", "bar"],
                 &[Section::Implementations],
+                None,
             ),
             "members 'foo', 'bar' not found on 'jiff::Timestamp' (searched: implementations; trait impls, deref targets, and extension traits are not searched)"
         );
         assert_eq!(
-            format_missing_members_error("probe::Empty", &["foo"], &[]),
+            format_missing_members_error("probe::Empty", &["foo"], &[], None),
             "member 'foo' not found on 'probe::Empty' (no inherent or trait method sections on this page; trait impls, deref targets, and extension traits are not searched)"
         );
         assert_eq!(
@@ -1186,15 +1515,243 @@ mod tests {
                         context: "normal".into(),
                         missing: vec!["close".into()],
                         searched_sections: vec![Section::Implementations],
+                        direct_features: None,
+                        provider_features: None,
+                        same_unit: true,
                     },
                     IncompleteMemberMatch {
                         context: "build".into(),
                         missing: vec!["open".into()],
                         searched_sections: vec![Section::RequiredMethods],
+                        direct_features: None,
+                        provider_features: None,
+                        same_unit: true,
                     },
                 ],
             ),
             "requested members not all found on any single resolved owner of 'api::Split' (normal: missing 'close' (searched: implementations); build: missing 'open' (searched: required-methods); trait impls, deref targets, and extension traits are not searched)"
+        );
+    }
+
+    #[test]
+    fn formats_unit_feature_summaries_and_miss_diagnostics() {
+        // Inactive candidates demote `_`-prefixed and `rustc-dep-of-std` behind public features and cap at 12.
+        let mut declared: Vec<String> = (0..13).map(|i| format!("feat_{i:02}")).collect();
+        declared.extend([
+            "_internal".into(),
+            "__bench".into(),
+            "rustc-dep-of-std".into(),
+            "active_b".into(),
+            "active_a".into(),
+        ]);
+        let summary = build_unit_feature_summary(
+            "demo",
+            "1.2.3",
+            false,
+            &["active_b".into(), "active_a".into(), "active_a".into()],
+            declared.iter().map(String::as_str),
+        );
+        assert_eq!(summary.active, vec!["active_a", "active_b"]);
+        assert_eq!(
+            summary.inactive_candidates.len(),
+            MAX_INACTIVE_CANDIDATES_DISPLAY
+        );
+        assert_eq!(summary.inactive_candidates[0], "feat_00");
+        assert_eq!(summary.inactive_candidates[11], "feat_11");
+        assert_eq!(summary.inactive_omitted, 4);
+        assert_eq!(
+            format_unit_miss_features(Some(&summary), Some(&summary), true).as_deref(),
+            Some(
+                "demo 1.2.3 active features: active_a, active_b; inactive feature candidates: feat_00, feat_01, feat_02, feat_03, feat_04, feat_05, feat_06, feat_07, feat_08, feat_09, feat_10, feat_11 (+4 more)"
+            )
+        );
+
+        // Active feature display caps cleanly at MAX_ACTIVE_FEATURES_DISPLAY.
+        let many_active: Vec<String> = (0..26).map(|i| format!("a{i:02}")).collect();
+        assert!(
+            format_feature_list(&many_active, MAX_ACTIVE_FEATURES_DISPLAY, 0)
+                .ends_with("a23 (+2 more)")
+        );
+        assert_eq!(
+            format_feature_list(&[], MAX_ACTIVE_FEATURES_DISPLAY, 0),
+            "(none)"
+        );
+
+        // Zero inactive features omits candidate clause; internal features appear after public when space allows.
+        let all_on = build_unit_feature_summary("small", "0.1.0", false, &["std".into()], ["std"]);
+        assert_eq!(
+            format_unit_miss_features(Some(&all_on), Some(&all_on), true).as_deref(),
+            Some("small 0.1.0 active features: std")
+        );
+        let unicode_width = build_unit_feature_summary(
+            "unicode-width",
+            "0.2.3",
+            false,
+            &[],
+            [
+                "cjk",
+                "core",
+                "default",
+                "no_std",
+                "rustc-dep-of-std",
+                "std",
+            ],
+        );
+        assert_eq!(
+            unicode_width.inactive_candidates,
+            vec![
+                "cjk",
+                "core",
+                "default",
+                "no_std",
+                "std",
+                "rustc-dep-of-std"
+            ]
+        );
+
+        // External re-export miss distinguishes provider from direct dependency (and host vs target).
+        let direct = build_unit_feature_summary(
+            "facade",
+            "1.0.0",
+            false,
+            &["default".into()],
+            ["default", "full"],
+        );
+        let provider = build_unit_feature_summary("inner", "0.2.0", true, &[], ["extra", "_priv"]);
+        assert_eq!(
+            format_unit_miss_features(Some(&direct), Some(&provider), false).as_deref(),
+            Some(
+                "provider inner 0.2.0 (host) active features: (none); inactive feature candidates: extra, _priv; direct dependency facade 1.0.0 (target) active features: default; inactive feature candidates: full"
+            )
+        );
+        assert_eq!(
+            format_incomplete_members_error(
+                "facade::Widget",
+                &[IncompleteMemberMatch {
+                    context: "normal".into(),
+                    missing: vec!["extra".into()],
+                    searched_sections: vec![Section::Implementations],
+                    direct_features: Some(direct.clone()),
+                    provider_features: Some(provider.clone()),
+                    same_unit: false,
+                }],
+            ),
+            "member 'extra' not found on 'facade::Widget' (searched: implementations; trait impls, deref targets, and extension traits are not searched; provider inner 0.2.0 (host) active features: (none); inactive feature candidates: extra, _priv; direct dependency facade 1.0.0 (target) active features: default; inactive feature candidates: full)"
+        );
+
+        // Multi-context incomplete match includes per-context feature summaries.
+        let target_unit = build_unit_feature_summary(
+            "split",
+            "0.1.0",
+            false,
+            &["client".into()],
+            ["client", "server"],
+        );
+        let host_unit = build_unit_feature_summary(
+            "split",
+            "0.1.0",
+            true,
+            &["server".into()],
+            ["client", "server"],
+        );
+        let multi_err = format_incomplete_members_error(
+            "split::Api",
+            &[
+                IncompleteMemberMatch {
+                    context: "normal".into(),
+                    missing: vec!["serve".into()],
+                    searched_sections: vec![Section::Implementations],
+                    direct_features: Some(target_unit.clone()),
+                    provider_features: Some(target_unit.clone()),
+                    same_unit: true,
+                },
+                IncompleteMemberMatch {
+                    context: "build".into(),
+                    missing: vec!["connect".into()],
+                    searched_sections: vec![Section::Implementations],
+                    direct_features: Some(host_unit.clone()),
+                    provider_features: Some(host_unit.clone()),
+                    same_unit: true,
+                },
+            ],
+        );
+        assert!(
+            multi_err.contains("normal: missing 'serve' (searched: implementations; split 0.1.0 active features: client; inactive feature candidates: server)"),
+            "{multi_err}"
+        );
+        assert!(
+            multi_err.contains("build: missing 'connect' (searched: implementations; split 0.1.0 active features: server; inactive feature candidates: client)"),
+            "{multi_err}"
+        );
+
+        // Whole-item miss formatting: empty, single, and multi-context.
+        assert_eq!(
+            format_item_not_found_error("demo::Missing", &[]),
+            "item 'demo::Missing' not found in rustdoc HTML"
+        );
+        assert_eq!(
+            format_item_not_found_error(
+                "demo::Missing",
+                &[ItemMissSummary {
+                    context: "normal".into(),
+                    direct_features: None,
+                    provider_features: None,
+                    same_unit: true,
+                }],
+            ),
+            "item 'demo::Missing' not found in rustdoc HTML"
+        );
+        assert_eq!(
+            format_item_not_found_error(
+                "split::ServerRequest",
+                &[ItemMissSummary {
+                    context: "normal".into(),
+                    direct_features: Some(target_unit.clone()),
+                    provider_features: Some(target_unit.clone()),
+                    same_unit: true,
+                }],
+            ),
+            "item 'split::ServerRequest' not found in rustdoc HTML (split 0.1.0 active features: client; inactive feature candidates: server)"
+        );
+        assert_eq!(
+            format_item_not_found_error(
+                "split::Missing",
+                &[
+                    ItemMissSummary {
+                        context: "normal".into(),
+                        direct_features: Some(target_unit),
+                        provider_features: None,
+                        same_unit: true,
+                    },
+                    ItemMissSummary {
+                        context: "build".into(),
+                        direct_features: Some(host_unit),
+                        provider_features: None,
+                        same_unit: true,
+                    },
+                ],
+            ),
+            "item 'split::Missing' not found in rustdoc HTML (normal: split 0.1.0 active features: client; inactive feature candidates: server; build: split 0.1.0 active features: server; inactive feature candidates: client)"
+        );
+        assert_eq!(
+            format_item_not_found_error(
+                "split::NoneInfo",
+                &[
+                    ItemMissSummary {
+                        context: "normal".into(),
+                        direct_features: None,
+                        provider_features: None,
+                        same_unit: true,
+                    },
+                    ItemMissSummary {
+                        context: "build".into(),
+                        direct_features: None,
+                        provider_features: None,
+                        same_unit: true,
+                    },
+                ],
+            ),
+            "item 'split::NoneInfo' not found in rustdoc HTML"
         );
     }
 }
