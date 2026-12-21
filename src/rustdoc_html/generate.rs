@@ -478,6 +478,10 @@ pub(crate) fn generate(
     };
     fs::create_dir_all(&generation)
         .map_err(|error| format!("cannot create {generation}: {error}"))?;
+    let generation = generation
+        .as_std_path()
+        .canonicalize()
+        .unwrap_or_else(|_| generation.into_std_path_buf());
     let generation_lock = fs::File::options()
         .read(true)
         .write(true)
@@ -495,20 +499,18 @@ pub(crate) fn generate(
     if fs::read_to_string(&generated_manifest).ok().as_deref() != Some(&contents) {
         let _ = fs::remove_file(&verified_stamp);
         let _ = fs::remove_file(&doc_ready_stamp);
-        atomic_write(generated_lockfile.as_std_path(), |file| {
-            file.write_all(&lock)
-        })
-        .and_then(|()| atomic_write(generation.join("lib.rs").as_std_path(), |_| Ok(())))
-        .and_then(|()| {
-            atomic_write(generated_manifest.as_std_path(), |file| {
-                file.write_all(contents.as_bytes())
+        atomic_write(&generated_lockfile, |file| file.write_all(&lock))
+            .and_then(|()| atomic_write(&generation.join("lib.rs"), |_| Ok(())))
+            .and_then(|()| {
+                atomic_write(&generated_manifest, |file| {
+                    file.write_all(contents.as_bytes())
+                })
             })
-        })
-        .map_err(|error| format!("cannot prepare documentation manifest: {error}"))?;
+            .map_err(|error| format!("cannot prepare documentation manifest: {error}"))?;
     }
     drop(lock);
     if configured_lockfile.is_some() {
-        compiler.lockfile = Some(generated_lockfile.clone().into_std_path_buf());
+        compiler.lockfile = Some(generated_lockfile.clone());
     }
     let already_verified = generated_lockfile.is_file()
         && fs::read_to_string(&verified_stamp).ok().as_deref() == Some(package.id.repr.as_str());
@@ -521,10 +523,7 @@ pub(crate) fn generate(
             .current_dir(manifest.parent().expect("manifest has a parent"))
             .other_options(vec!["--offline".into()]);
         if configured_lockfile.is_some() {
-            metadata_command.env(
-                cargo_graph::LOCKFILE_PATH_ENV,
-                generated_lockfile.as_std_path(),
-            );
+            metadata_command.env(cargo_graph::LOCKFILE_PATH_ENV, &generated_lockfile);
         }
         let generated_metadata = metadata_command
             .exec()
@@ -584,7 +583,7 @@ pub(crate) fn generate(
                 package.id
             ));
         }
-        atomic_write(verified_stamp.as_std_path(), |file| {
+        atomic_write(&verified_stamp, |file| {
             file.write_all(package.id.repr.as_bytes())
         })
         .map_err(|error| format!("cannot save documentation verification stamp: {error}"))?;
@@ -601,8 +600,8 @@ pub(crate) fn generate(
             .parent()
             .expect("manifest has a parent")
             .to_path_buf(),
-        generated_manifest: generated_manifest.clone().into_std_path_buf(),
-        generation: generation.clone().into_std_path_buf(),
+        generated_manifest: generated_manifest.clone(),
+        generation: generation.clone(),
         shared_build,
         shared_build_active: metadata.build_directory.is_some(),
         target: target.map(str::to_string),
@@ -615,14 +614,14 @@ pub(crate) fn generate(
         compiler,
         rustdoc: rustdoc.clone(),
         all_immutable,
-        doc_ready_stamp: doc_ready_stamp.clone().into_std_path_buf(),
+        doc_ready_stamp: doc_ready_stamp.clone(),
     };
     let cached_docs = if already_verified && all_immutable {
         fs::read_to_string(&doc_ready_stamp)
             .ok()
-            .map(|relative| generation.as_std_path().join(relative.trim()))
+            .map(|relative| generation.join(relative.trim()))
             .filter(|dir| {
-                dir.starts_with(generation.as_std_path())
+                dir.starts_with(&generation)
                     && dir.join(&crate_dir_name).join("index.html").is_file()
             })
     } else {

@@ -227,8 +227,20 @@ fn parse_member_list(value: &str) -> Result<Vec<String>, String> {
 }
 
 fn is_valid_member_ident(token: &str) -> bool {
-    syn::parse_str::<syn::Ident>(token).is_ok()
-        || (!token.starts_with("r#") && syn::parse_str::<syn::Ident>(&format!("r#{token}")).is_ok())
+    if token.contains('/') || token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Ok(ident) = syn::parse_str::<syn::Ident>(token) {
+        let parsed = ident.to_string();
+        return parsed == token
+            || crate::imports::identifier_key(&parsed) == crate::imports::identifier_key(token);
+    }
+    !token.starts_with("r#")
+        && syn::parse_str::<syn::Ident>(&format!("r#{token}")).is_ok_and(|ident| {
+            let parsed = ident.to_string();
+            parsed == format!("r#{token}")
+                || crate::imports::identifier_key(&parsed) == crate::imports::identifier_key(token)
+        })
 }
 
 fn unicode_value(value: OsString, label: &str) -> Result<String, String> {
@@ -398,15 +410,21 @@ mod tests {
             "--member",
             "from_second",
             "--member",
-            "as_second,r#match type café",
+            "as_second,r#match type cafe\u{0301}",
             "--member",
-            "match",
+            "match,café",
             "--signatures-only",
         ])
         .unwrap();
         assert_eq!(
             parsed.section_filter.members,
-            vec!["from_second", "as_second", "r#match", "type", "café"]
+            vec![
+                "from_second",
+                "as_second",
+                "r#match",
+                "type",
+                "cafe\u{0301}"
+            ]
         );
         assert!(parsed.section_filter.has_members());
         assert!(parsed.section_filter.signatures_only);
@@ -421,7 +439,20 @@ mod tests {
                 .unwrap_err()
                 .contains("--member requires at least one member name")
         );
-        for invalid in ["Foo::bar", "bar()", "123", "a-b", "foo*", "self", "Self"] {
+        for invalid in [
+            "Foo::bar",
+            "bar()",
+            "123",
+            "a-b",
+            "foo*",
+            "self",
+            "Self",
+            "regular/*x*/",
+            "/*x*/regular",
+            "regular//()",
+            "regular//x",
+            "\u{feff}regular",
+        ] {
             assert!(
                 args(&["jiff::Timestamp", "--member", invalid])
                     .unwrap_err()

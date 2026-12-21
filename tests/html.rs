@@ -6796,19 +6796,8 @@ where
 }
 
 impl Pair<'static, str, str> {
-    /// Static str pair constructor.
-    pub fn new(left: &'static str, right: &'static str) -> Self {
-        Self { left, right }
-    }
-
     #[deprecated(note = "use new")]
     pub fn legacy(&self) {}
-}
-
-impl Pair<'static, u8, u8> {
-    pub fn only_u8(&self) -> u8 {
-        *self.left
-    }
 }
 
 impl Deref for Pair<'static, str, str> {
@@ -6824,6 +6813,75 @@ impl fmt::Display for Pair<'static, str, str> {
         f.write_str(self.left)
     }
 }
+
+/// Disjoint inherent impls that compile cleanly and produce `method.new` and `method.new-1`.
+pub struct Slot<T>(pub T);
+
+impl Slot<u8> {
+    /// Creates a u8 slot.
+    pub fn new(value: u8) -> Self {
+        Self(value)
+    }
+}
+
+impl Slot<u16> {
+    /// Creates a u16 slot.
+    pub fn new(value: u16) -> Self {
+        Self(value)
+    }
+}
+
+impl Slot<u32> {
+    pub fn only_u32(&self) -> u32 {
+        self.0
+    }
+}
+
+/// Non-deprecated struct with a deprecated field (field badge must not leak to owner).
+pub struct WithOldField {
+    #[deprecated(note = "old field")]
+    pub field: u8,
+}
+
+impl WithOldField {
+    /// Initializes value.
+    pub fn init() -> Self {
+        #[allow(deprecated)]
+        Self { field: 0 }
+    }
+}
+
+/// Deprecated owner whose own badge must survive.
+#[deprecated(note = "old owner")]
+pub struct OldOwner;
+
+impl OldOwner {
+    pub fn make() -> Self {
+        Self
+    }
+}
+
+/// Trait sharing its name with an external std macro re-export.
+pub trait Plus {
+    fn plus(&self) -> usize;
+}
+
+#[doc(no_inline)]
+pub use std::println as Plus;
+
+/// Braced struct sharing its name with an external std value re-export.
+pub struct Braced {
+    pub x: usize,
+}
+
+impl Braced {
+    pub fn build() -> Self {
+        Self { x: 0 }
+    }
+}
+
+#[doc(no_inline)]
+pub use std::mem::drop as Braced;
 
 #[macro_export]
 macro_rules! Dual {
@@ -6851,11 +6909,44 @@ impl Choice {
     }
 }
 
+pub mod renames {
+    #[doc(no_inline)]
+    pub use super::Choice as One;
+    #[doc(no_inline)]
+    pub use super::Choice::One as Variant2;
+}
+
+#[doc(no_inline)]
+pub use renames::One as RealChoice;
+#[doc(no_inline)]
+pub use renames::Variant2 as ChainVariant;
+
+pub enum Same {
+    Same,
+}
+
+impl Same {
+    pub fn run() {}
+}
+
+#[doc(no_inline)]
+pub use Same as AliasSameEnum;
+#[doc(no_inline)]
+pub use Same::Same as AliasSameVar;
+
 /// Free function (not a method owner).
 pub fn free_fn() {}
 "#,
     )
     .unwrap();
+    // Ensure the fixture itself compiles cleanly with rustc.
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--locked", "-p", "api"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
 
     // 1. Trait required method keeps trait header + bounds and ignores foreign impl on u8.
     let trait_call = success(query(root, "alias::Service", &["--member", "call"]));
@@ -6925,7 +7016,7 @@ pub fn free_fn() {}
     assert!(dyn_impl.contains("pub fn on_dyn(&self)"), "{dyn_impl}");
     assert!(!dyn_impl.contains("## Required Methods"), "{dyn_impl}");
 
-    // 4. Multiple matching inherent impls are shown separately with all bounds, excluding unrelated impls/methods.
+    // 4. Bounds on generic inherent impl and multiple disjoint inherent impls shown separately.
     let pair_new = success(query(root, "alias::Pair", &["--member", "new"]));
     assert!(
         pair_new.contains("TLeft: AsRef<str> + ?Sized")
@@ -6936,20 +7027,39 @@ pub fn free_fn() {}
         pair_new.contains("Creates a new pair from string-like references."),
         "{pair_new}"
     );
-    assert!(
-        pair_new.contains("impl Pair<'static, str, str>"),
-        "{pair_new}"
-    );
-    assert!(
-        pair_new.contains("Static str pair constructor."),
-        "{pair_new}"
-    );
-    assert!(
-        !pair_new.contains("impl Pair<'static, u8, u8>"),
-        "{pair_new}"
-    );
     assert!(!pair_new.contains("left_len"), "{pair_new}");
     assert!(!pair_new.contains("Pair struct prose"), "{pair_new}");
+
+    let slot_new = success(query(root, "alias::Slot", &["--member", "new"]));
+    assert!(
+        slot_new.contains("impl Slot<u8>")
+            && slot_new.contains("Creates a u8 slot.")
+            && slot_new.contains("pub fn new(value: u8) -> Self"),
+        "{slot_new}"
+    );
+    assert!(
+        slot_new.contains("impl Slot<u16>")
+            && slot_new.contains("Creates a u16 slot.")
+            && slot_new.contains("pub fn new(value: u16) -> Self"),
+        "{slot_new}"
+    );
+    assert!(!slot_new.contains("impl Slot<u32>"), "{slot_new}");
+    assert!(!slot_new.contains("only_u32"), "{slot_new}");
+
+    // 4b. Field deprecation must not leak onto non-deprecated owner; owner deprecation survives.
+    for extra in [&[][..], &["--signatures-only"][..]] {
+        let mut flags = vec!["--member", "init"];
+        flags.extend_from_slice(extra);
+        let init = success(query(root, "alias::WithOldField", &flags));
+        assert!(init.contains("pub fn init() -> Self"), "{init}");
+        assert!(!init.contains("old field"), "{init}");
+
+        let mut owner_flags = vec!["--member", "make"];
+        owner_flags.extend_from_slice(extra);
+        let old_owner = success(query(root, "alias::OldOwner", &owner_flags));
+        assert!(old_owner.contains("old owner"), "{old_owner}");
+        assert!(old_owner.contains("pub fn make() -> Self"), "{old_owner}");
+    }
 
     // 5. Repeatable `--member` + `--signatures-only`, and undocumented deprecated inherent method.
     let pair_multi = success(query(
@@ -6987,15 +7097,27 @@ pub fn free_fn() {}
     );
     assert!(pair_legacy.contains("use new"), "{pair_legacy}");
 
-    // 6. Disjoint namespace (struct + macro) selects the type-namespace owner.
+    // 6. Disjoint namespaces (local macro and external std macro/value re-exports) select type-namespace owner.
     let dual = success(query(
         root,
         "alias::Dual",
         &["--member", "run", "--signatures-only"],
     ));
     assert!(dual.contains("pub fn run(&self)"), "{dual}");
+    let plus = success(query(
+        root,
+        "alias::Plus",
+        &["--member", "plus", "--signatures-only"],
+    ));
+    assert!(plus.contains("fn plus(&self) -> usize"), "{plus}");
+    let braced = success(query(
+        root,
+        "alias::Braced",
+        &["--member", "build", "--signatures-only"],
+    ));
+    assert!(braced.contains("pub fn build() -> Self"), "{braced}");
 
-    // 7. Enum inherent method succeeds, while enum variant is rejected as a `--member` owner.
+    // 7. Enum inherent method, variant rejection, and enum re-export alias chains (including Rust 1.90 bare links).
     let choice_make = success(query(
         root,
         "alias::Choice",
@@ -7007,6 +7129,73 @@ pub fn free_fn() {}
     );
     let variant_err = failure(query(root, "alias::Choice::One", &["--member", "make"]));
     assert!(variant_err.contains("enum variant"), "{variant_err}");
+
+    let real_choice = success(query(
+        root,
+        "alias::RealChoice",
+        &["--member", "make", "--signatures-only"],
+    ));
+    assert!(
+        real_choice.contains("pub fn make() -> Self"),
+        "{real_choice}"
+    );
+    assert!(
+        success(query(root, "alias::RealChoice::One", &[])).contains("Enum Choice"),
+        "enum alias colliding with variant label must keep child traversal working"
+    );
+    let real_choice_hint = failure(query(root, "alias::RealChoice::make", &[]));
+    assert!(
+        real_choice_hint.contains("excra 'alias::RealChoice' --member make"),
+        "{real_choice_hint}"
+    );
+    assert!(
+        success(query(
+            root,
+            "alias::AliasSameEnum",
+            &["--member", "run", "--signatures-only"],
+        ))
+        .contains("pub fn run()")
+    );
+    assert!(
+        failure(query(root, "alias::AliasSameVar", &["--member", "run"])).contains("variant")
+            || failure(query(root, "alias::AliasSameVar", &["--member", "run"]))
+                .contains("has no rustdoc HTML page")
+    );
+    assert!(success(query(root, "alias::AliasSameVar", &[])).contains("Enum Same"));
+    assert!(success(query(root, "alias::ChainVariant", &[])).contains("Enum Choice"));
+
+    // Simulate Rust 1.90 bare enum links (omitting `#variant.*` fragments) on cached index.html.
+    let choice_page = paths(&choice_make, "source: ").remove(0);
+    let index_html_path = choice_page.parent().unwrap().join("index.html");
+    let original_index = fs::read_to_string(&index_html_path).unwrap();
+    let legacy_index = original_index
+        .replace("enum.Choice.html#variant.One", "enum.Choice.html")
+        .replace("enum.Same.html#variant.Same", "enum.Same.html");
+    fs::write(&index_html_path, &legacy_index).unwrap();
+    assert!(
+        failure(query(root, "alias::ChainVariant", &["--member", "make"]))
+            .contains("has no rustdoc HTML page"),
+        "bare legacy variant re-export must fail closed for --member"
+    );
+    assert!(
+        failure(query(root, "alias::AliasSameVar", &["--member", "run"]))
+            .contains("has no rustdoc HTML page"),
+        "bare legacy same-name variant re-export must fail closed for --member"
+    );
+    assert!(
+        success(query(root, "alias::ChainVariant", &[])).contains("Enum Choice"),
+        "ordinary variant-to-enum page lookup must stay working"
+    );
+    assert!(
+        success(query(
+            root,
+            "alias::RealChoice",
+            &["--member", "make", "--signatures-only"]
+        ))
+        .contains("pub fn make() -> Self"),
+        "real enum alias still works on legacy HTML"
+    );
+    fs::write(&index_html_path, original_index).unwrap();
 
     // 8. Missing members exit nonzero and name the sections searched with a narrow claim.
     let trait_miss = failure(query(root, "alias::Service", &["--member", "missing"]));
@@ -7082,6 +7271,277 @@ pub fn free_fn() {}
         ))
         .contains("--member cannot be combined")
     );
+}
+
+#[test]
+fn member_lookup_cross_context_requires_single_complete_owner_and_defers_incompatible_contexts() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nnormal = []\nbuild = []\n",
+        r#"
+#[cfg(feature = "normal")]
+pub struct Split;
+#[cfg(feature = "normal")]
+impl Split {
+    pub fn open() {}
+}
+#[cfg(feature = "build")]
+pub trait Split {
+    fn close(&self);
+}
+
+pub struct OneComplete;
+impl OneComplete {
+    pub fn open() {}
+    #[cfg(feature = "build")]
+    pub fn close() {}
+}
+
+pub struct BothComplete;
+impl BothComplete {
+    pub fn open() {}
+    pub fn close() {}
+}
+
+pub enum E {
+    Next,
+}
+
+#[cfg(feature = "normal")]
+#[doc(no_inline)]
+pub use E::Next as Mixed;
+
+#[cfg(feature = "build")]
+pub struct Mixed;
+#[cfg(feature = "build")]
+impl Mixed {
+    pub fn run() {}
+}
+
+#[cfg(feature = "normal")]
+pub struct Flip;
+#[cfg(feature = "build")]
+pub mod Flip {
+    pub struct Item;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\ndep = { path = \"../dep\", features = [\"normal\"] }\n\
+         [build-dependencies]\ndep = { path = \"../dep\", features = [\"build\"] }\n",
+        "pub fn use_normal() { dep::Split::open(); let _ = (dep::OneComplete::open, dep::BothComplete::open, dep::Mixed, dep::Flip); }\n",
+    );
+    fs::write(
+        root.join("app/build.rs"),
+        "fn main() { dep::OneComplete::close(); dep::Mixed::run(); let _ = dep::Flip::Item; }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // 1. Split owners across normal/build must fail exit 2 (neither single owner satisfies both).
+    let split = failure(query(
+        root,
+        "dep::Split",
+        &["--include-build", "--member", "open,close"],
+    ));
+    assert!(
+        split.contains("normal: missing 'close' (searched: implementations)")
+            && split.contains("build: missing 'open' (searched: required-methods)"),
+        "{split}"
+    );
+
+    // 2. When one context satisfies the whole request, return only that complete context.
+    let one = success(query(
+        root,
+        "dep::OneComplete",
+        &[
+            "--include-build",
+            "--member",
+            "open,close",
+            "--signatures-only",
+        ],
+    ));
+    assert!(one.contains("dependency: build\n"), "{one}");
+    assert!(!one.contains("dependency: normal\n"), "{one}");
+    assert!(
+        one.contains("pub fn open()") && one.contains("pub fn close()"),
+        "{one}"
+    );
+
+    // 3. When both contexts satisfy the request, return both.
+    let both = success(query(
+        root,
+        "dep::BothComplete",
+        &[
+            "--include-build",
+            "--member",
+            "open,close",
+            "--signatures-only",
+        ],
+    ));
+    assert!(
+        both.contains("dependency: normal\n") && both.contains("dependency: build\n"),
+        "{both}"
+    );
+
+    // 4. Variant in normal must not discard valid struct owner in build.
+    let mixed = success(query(
+        root,
+        "dep::Mixed",
+        &["--include-build", "--member", "run", "--signatures-only"],
+    ));
+    assert!(
+        mixed.contains("dependency: build\n") && mixed.contains("pub fn run()"),
+        "{mixed}"
+    );
+
+    // 5. Struct in normal must not discard valid module path in build.
+    let flip = success(query(root, "dep::Flip::Item", &["--include-build"]));
+    assert!(
+        flip.contains("dependency: build\n") && flip.contains("pub struct Item;"),
+        "{flip}"
+    );
+
+    // 6. Variant-only query (normal only, no --include-build) still reports the variant error.
+    let var_only = failure(query(root, "dep::Mixed", &["--member", "run"]));
+    assert!(var_only.contains("enum variant"), "{var_only}");
+}
+
+#[test]
+fn member_owner_hint_preserves_selection_flags_for_dev_and_virtual_workspace_replay() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("my workspace");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"devdep\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    member(
+        &root,
+        "devdep",
+        "[package]\nname = \"devdep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n",
+        "pub struct Helper;\nimpl Helper {\n    #[cfg(feature = \"extra\")]\n    pub fn ping() {}\n}\n",
+    );
+    member(
+        &root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [features]\nwith_extra = [\"devdep/extra\"]\n\
+         [dev-dependencies]\ndevdep = { path = \"../devdep\" }\n",
+        "pub fn ok() {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--tests", "-p", "app"])
+            .current_dir(&root)
+            .output()
+            .unwrap(),
+    );
+
+    let err = failure(query(
+        &root,
+        "devdep::Helper::ping",
+        &[
+            "--package",
+            "app",
+            "--include-dev",
+            "--features",
+            "with_extra",
+            "--signatures-only",
+            "--section",
+            "implementations",
+        ],
+    ));
+    let expected_root = format!("--root '{}'", root.display());
+    assert!(
+        err.contains("excra 'devdep::Helper' --member ping")
+            && err.contains(&expected_root)
+            && err.contains("--package app")
+            && err.contains("--features with_extra")
+            && err.contains("--include-dev")
+            && err.contains("--signatures-only")
+            && !err.contains("--section"),
+        "{err}"
+    );
+    // Replaying with the carried flags succeeds.
+    let replayed = success(query(
+        &root,
+        "devdep::Helper",
+        &[
+            "--member",
+            "ping",
+            "--package",
+            "app",
+            "--include-dev",
+            "--features",
+            "with_extra",
+            "--signatures-only",
+        ],
+    ));
+    assert!(replayed.contains("pub fn ping()"), "{replayed}");
+}
+
+#[test]
+#[cfg(unix)]
+fn symlinked_target_dir_reuses_cache_and_preserves_saved_markdown() {
+    use std::os::unix::fs::symlink;
+
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        "pub struct Slot;\nimpl Slot { pub fn new() -> Self { Self } }\n\
+         pub struct Foo;\nimpl Foo { pub fn init() {} }\n",
+    )
+    .unwrap();
+    let physical_target = dir.path().join("physical-target");
+    let symlink_target = dir.path().join("symlink-target");
+    fs::create_dir_all(&physical_target).unwrap();
+    symlink(&physical_target, &symlink_target).unwrap();
+
+    let first_out = query_command(root, "alias::Slot", &["--member", "new"])
+        .env("CARGO_TARGET_DIR", &symlink_target)
+        .output()
+        .unwrap();
+    let first = success(first_out);
+    let slot_md = paths(&first, "markdown: ").remove(0);
+    assert!(slot_md.is_file(), "{}", slot_md.display());
+
+    let second_out = query_command(root, "alias::Foo", &["--member", "init"])
+        .env("CARGO_TARGET_DIR", &symlink_target)
+        .output()
+        .unwrap();
+    let second_stderr = String::from_utf8_lossy(&second_out.stderr).into_owned();
+    let second = success(second_out);
+    let foo_md = paths(&second, "markdown: ").remove(0);
+    assert!(
+        !second_stderr.contains("Documenting api"),
+        "symlinked target dir should reuse warm doc cache without re-documenting: {second_stderr}"
+    );
+    assert!(
+        slot_md.is_file(),
+        "previously cached markdown must remain intact: {}",
+        slot_md.display()
+    );
+    assert!(foo_md.is_file(), "{}", foo_md.display());
 }
 
 #[test]

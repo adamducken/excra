@@ -10,7 +10,7 @@ use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package, Package
 use cli::{Consumer, FeatureSelection, ParsedCommand};
 use resolver::{DependencyFilter, MetadataIndex, ResolvedDependency, package_spec, select_package};
 use sections::{Section, SectionFilter};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -221,7 +221,7 @@ fn run() -> Result<(), String> {
 
     let session = cargo_graph::CargoSession {
         manifest,
-        target: args.target,
+        target: args.target.clone(),
         config,
         resolver_version,
         dev_profile,
@@ -315,10 +315,18 @@ fn run() -> Result<(), String> {
 
     const MAX_EXTERNAL_HOPS: usize = 16;
 
+    #[derive(Debug, Clone)]
+    enum DeferredLookupMiss {
+        NoMemberPage(String),
+        VariantOwner(String),
+        NonOwner(String),
+    }
+
     let mut import_matched = vec![false; imports.len()];
     let mut import_verified_owner = vec![false; imports.len()];
-    let mut matched_member_keys: HashSet<String> = HashSet::new();
-    let mut searched_member_sections: Vec<Section> = Vec::new();
+    let mut import_deferred_miss: Vec<Option<DeferredLookupMiss>> = vec![None; imports.len()];
+    let mut any_complete_member_owner = false;
+    let mut incomplete_member_matches: Vec<IncompleteMemberMatch> = Vec::new();
     let mut reports = Vec::new();
     for build in [false, true] {
         let group = queries
@@ -339,7 +347,11 @@ fn run() -> Result<(), String> {
                 .cloned()
                 .chain(import.item.iter().cloned())
                 .collect::<Vec<_>>();
-            let namespaces = if import.self_parent { 1 } else { 1 | 2 | 4 };
+            let namespaces = if import.self_parent || args.section_filter.has_members() {
+                1
+            } else {
+                1 | 2 | 4
+            };
             dispatched.insert(
                 (query_index, unit.clone(), path.clone(), import.self_parent),
                 namespaces,
@@ -381,13 +393,22 @@ fn run() -> Result<(), String> {
                 )?;
                 // Keep only one crate lock at a time, through repair, page conversion, and read.
                 let mut repaired = false;
-                let (resolved_local, pages, batch_external) = loop {
+                let (
+                    resolved_local,
+                    pages,
+                    batch_external,
+                    batch_verified_owners,
+                    batch_deferred_misses,
+                ) = loop {
                     let mut lookup = docs.lookup();
                     let mut resolved_local = Vec::with_capacity(batch.len());
                     let mut pages = Vec::with_capacity(batch.len());
                     let mut batch_external = Vec::new();
+                    let mut batch_verified_owners = Vec::new();
+                    let mut batch_deferred_misses = Vec::new();
                     let mut missing_cached = None;
                     for item in &batch {
+                        let import_index = group[item.query_index].0;
                         let display_path = group[item.query_index].1.full_path();
                         let outcome = match lookup.find_target(
                             &crate_name,
@@ -402,22 +423,30 @@ fn run() -> Result<(), String> {
                                 break;
                             }
                             Err(rustdoc_html::LookupError::NoMemberPage(message)) => {
-                                if !args.section_filter.has_members()
-                                    && let Some(hint) = member_owner_hint(group[item.query_index].1)
-                                {
-                                    return Err(format!("{message}; {hint}"));
-                                }
-                                return Err(message);
+                                batch_deferred_misses.push((
+                                    import_index,
+                                    DeferredLookupMiss::NoMemberPage(message),
+                                ));
+                                continue;
+                            }
+                            Err(rustdoc_html::LookupError::NonOwnerBinding(message)) => {
+                                batch_deferred_misses
+                                    .push((import_index, DeferredLookupMiss::NonOwner(message)));
+                                continue;
                             }
                             Err(error) => return Err(error.to_string()),
                         };
                         if outcome.matched_variant && args.section_filter.has_members() {
-                            return Err(format!(
-                                "item '{display_path}' is an enum variant, not a type or trait owner for --member"
+                            batch_deferred_misses.push((
+                                import_index,
+                                DeferredLookupMiss::VariantOwner(format!(
+                                    "item '{display_path}' is an enum variant, not a type or trait owner for --member"
+                                )),
                             ));
+                            continue;
                         }
                         if outcome.verified_member_owner {
-                            import_verified_owner[group[item.query_index].0] = true;
+                            batch_verified_owners.push(import_index);
                         }
                         for (page, _) in &outcome.pages {
                             pages.push(page.clone());
@@ -466,8 +495,23 @@ fn run() -> Result<(), String> {
                             path.display()
                         ));
                     }
-                    break (resolved_local, pages, batch_external);
+                    break (
+                        resolved_local,
+                        pages,
+                        batch_external,
+                        batch_verified_owners,
+                        batch_deferred_misses,
+                    );
                 };
+                for import_index in batch_verified_owners {
+                    import_verified_owner[import_index] = true;
+                }
+                for (import_index, deferred) in batch_deferred_misses {
+                    let slot = &mut import_deferred_miss[import_index];
+                    if matches!(slot, None | Some(DeferredLookupMiss::NonOwner(_))) {
+                        *slot = Some(deferred);
+                    }
+                }
                 for (query_index, ext, next_ancestors) in batch_external {
                     let key = (
                         query_index,
@@ -552,18 +596,39 @@ fn run() -> Result<(), String> {
             });
             import_matched[*import_index] = true;
             if args.section_filter.has_members() {
-                if entries.iter().any(|entry| entry.namespaces & 1 != 0) {
-                    entries.retain(|entry| entry.namespaces & 1 != 0);
-                }
-                for entry in &entries {
-                    matched_member_keys.extend(entry.matched_members.iter().cloned());
-                    for &section in &entry.searched_sections {
-                        if !searched_member_sections.contains(&section) {
-                            searched_member_sections.push(section);
-                        }
+                let context_label = dependency
+                    .contexts
+                    .iter()
+                    .map(|context| context.label())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut complete_entries = Vec::new();
+                for entry in entries {
+                    let missing = args
+                        .section_filter
+                        .members
+                        .iter()
+                        .filter(|member| {
+                            let key = imports::identifier_key(member);
+                            !entry
+                                .matched_members
+                                .iter()
+                                .any(|found| found == key.as_ref())
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if missing.is_empty() {
+                        any_complete_member_owner = true;
+                        complete_entries.push(entry);
+                    } else {
+                        incomplete_member_matches.push(IncompleteMemberMatch {
+                            context: context_label.clone(),
+                            missing,
+                            searched_sections: entry.searched_sections,
+                        });
                     }
                 }
-                entries.retain(|entry| !entry.matched_members.is_empty());
+                entries = complete_entries;
                 if entries.is_empty() {
                     continue;
                 }
@@ -597,33 +662,36 @@ fn run() -> Result<(), String> {
     }
     for (import_index, import) in imports.iter().enumerate() {
         if !import_matched[import_index] {
+            if let Some(deferred) = &import_deferred_miss[import_index] {
+                return match deferred {
+                    DeferredLookupMiss::NoMemberPage(message) => {
+                        if !args.section_filter.has_members()
+                            && let Some(hint) = member_owner_hint(import, &args)
+                        {
+                            Err(format!("{message}; {hint}"))
+                        } else {
+                            Err(message.clone())
+                        }
+                    }
+                    DeferredLookupMiss::VariantOwner(message)
+                    | DeferredLookupMiss::NonOwner(message) => Err(message.clone()),
+                };
+            }
             let message = format!("item '{}' not found in rustdoc HTML", import.full_path());
             if !args.section_filter.has_members()
                 && import_verified_owner[import_index]
-                && let Some(hint) = member_owner_hint(import)
+                && let Some(hint) = member_owner_hint(import, &args)
             {
                 return Err(format!("{message}; {hint}"));
             }
             return Err(message);
         }
     }
-    if args.section_filter.has_members() {
-        let missing = args
-            .section_filter
-            .members
-            .iter()
-            .filter(|member| {
-                !matched_member_keys.contains(imports::identifier_key(member).as_ref())
-            })
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(format_missing_members_error(
-                &imports[0].full_path(),
-                &missing,
-                &searched_member_sections,
-            ));
-        }
+    if args.section_filter.has_members() && !any_complete_member_owner {
+        return Err(format_incomplete_members_error(
+            &imports[0].full_path(),
+            &incomplete_member_matches,
+        ));
     }
     for glob in &parsed.skipped_globs {
         eprintln!("excra: note: skipped glob import '{glob}' (glob imports are not expanded)");
@@ -733,15 +801,83 @@ struct ReportPage<'a> {
     matched_members: &'a [String],
 }
 
-fn member_owner_hint(import: &imports::ImportPath) -> Option<String> {
+struct IncompleteMemberMatch {
+    context: String,
+    missing: Vec<String>,
+    searched_sections: Vec<Section>,
+}
+
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':' | b',' | b'+')
+        })
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn member_owner_hint(import: &imports::ImportPath, args: &cli::Args) -> Option<String> {
     if import.self_parent || import.segments.is_empty() {
         return None;
     }
     let member = import.item.as_deref()?;
     let owner = format!("{}::{}", import.crate_name, import.segments.join("::"));
-    Some(format!(
-        "for a method on '{owner}', try: excra '{owner}' --member {member}"
-    ))
+    let mut command = format!("excra '{owner}' --member {}", shell_quote(member));
+    if args.root != Path::new(".") {
+        command.push_str(" --root ");
+        command.push_str(&shell_quote(&args.root.to_string_lossy()));
+    }
+    if let Some(package) = &args.package {
+        command.push_str(" --package ");
+        command.push_str(&shell_quote(package));
+    }
+    if let Some(target) = &args.target {
+        command.push_str(" --target ");
+        command.push_str(&shell_quote(target));
+    }
+    if let Some(consumer) = &args.consumer {
+        command.push_str(match consumer {
+            Consumer::Library => " --consumer lib",
+            Consumer::Binary => " --consumer bin",
+        });
+    }
+    if !args.feature_selection.features.is_empty() {
+        command.push_str(" --features ");
+        command.push_str(&shell_quote(&args.feature_selection.features.join(",")));
+    }
+    if args.feature_selection.all_features {
+        command.push_str(" --all-features");
+    }
+    if args.feature_selection.no_default_features {
+        command.push_str(" --no-default-features");
+    }
+    if args.include_dev {
+        command.push_str(" --include-dev");
+    }
+    if args.include_build {
+        command.push_str(" --include-build");
+    }
+    if args.section_filter.signatures_only {
+        command.push_str(" --signatures-only");
+    }
+    Some(format!("for a method on '{owner}', try: {command}"))
+}
+
+fn format_searched_scope(searched_sections: &[Section]) -> String {
+    if searched_sections.is_empty() {
+        "no inherent or trait method sections on this page".to_string()
+    } else {
+        let sections = searched_sections
+            .iter()
+            .map(|section| section.canonical_name())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("searched: {sections}")
+    }
 }
 
 fn format_missing_members_error(
@@ -759,18 +895,40 @@ fn format_missing_members_error(
             .join(", ");
         format!("members {list}")
     };
-    let scope = if searched_sections.is_empty() {
-        "no inherent or trait method sections on this page".to_string()
-    } else {
-        let sections = searched_sections
-            .iter()
-            .map(|section| section.canonical_name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("searched: {sections}")
-    };
+    let scope = format_searched_scope(searched_sections);
     format!(
         "{subject} not found on '{owner}' ({scope}; trait impls, deref targets, and extension traits are not searched)"
+    )
+}
+
+fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch]) -> String {
+    if let [single] = matches {
+        let missing = single
+            .missing
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        return format_missing_members_error(owner, &missing, &single.searched_sections);
+    }
+    let details = matches
+        .iter()
+        .map(|entry| {
+            let missing = entry
+                .missing
+                .iter()
+                .map(|member| format!("'{member}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{}: missing {missing} ({})",
+                entry.context,
+                format_searched_scope(&entry.searched_sections)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "requested members not all found on any single resolved owner of '{owner}' ({details}; trait impls, deref targets, and extension traits are not searched)"
     )
 }
 
@@ -875,9 +1033,29 @@ fn render_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_missing_members_error, format_section_metadata, member_owner_hint};
+    use super::{
+        IncompleteMemberMatch, format_incomplete_members_error, format_missing_members_error,
+        format_section_metadata, member_owner_hint,
+    };
+    use crate::cli::{Args, Consumer, FeatureSelection};
     use crate::imports::parse_use_line;
     use crate::sections::{Section, SectionFilter};
+    use std::path::PathBuf;
+
+    fn default_args() -> Args {
+        Args {
+            root: PathBuf::from("."),
+            use_line: String::new(),
+            package: None,
+            target: None,
+            consumer: None,
+            include_dev: false,
+            include_build: false,
+            all_markdown: false,
+            section_filter: SectionFilter::default(),
+            feature_selection: FeatureSelection::default(),
+        }
+    }
 
     #[test]
     fn formats_filtered_section_metadata() {
@@ -921,26 +1099,62 @@ mod tests {
 
     #[test]
     fn formats_member_owner_hints_and_missing_member_errors() {
+        let plain = default_args();
         assert_eq!(
-            member_owner_hint(&parse_use_line("itertools::Itertools::intersperse").unwrap())
-                .as_deref(),
+            member_owner_hint(
+                &parse_use_line("itertools::Itertools::intersperse").unwrap(),
+                &plain,
+            )
+            .as_deref(),
             Some(
                 "for a method on 'itertools::Itertools', try: excra 'itertools::Itertools' --member intersperse"
             )
         );
         assert_eq!(
-            member_owner_hint(&parse_use_line("jiff::timestamp::Timestamp::from_second").unwrap())
-                .as_deref(),
+            member_owner_hint(
+                &parse_use_line("jiff::timestamp::Timestamp::from_second").unwrap(),
+                &plain,
+            )
+            .as_deref(),
             Some(
                 "for a method on 'jiff::timestamp::Timestamp', try: excra 'jiff::timestamp::Timestamp' --member from_second"
             )
         );
+        let mut with_flags = default_args();
+        with_flags.root = PathBuf::from("/tmp/my workspace");
+        with_flags.package = Some("app".into());
+        with_flags.target = Some("x86_64-unknown-linux-gnu".into());
+        with_flags.consumer = Some(Consumer::Binary);
+        with_flags.feature_selection = FeatureSelection {
+            features: vec!["unicode-width/cjk".into()],
+            all_features: false,
+            no_default_features: true,
+        };
+        with_flags.include_dev = true;
+        with_flags.include_build = true;
+        with_flags.section_filter.signatures_only = true;
+        with_flags
+            .section_filter
+            .add_include(&[Section::Implementations]);
         assert_eq!(
-            member_owner_hint(&parse_use_line("itertools::Itertools").unwrap()),
+            member_owner_hint(
+                &parse_use_line("pretty_assertions::StrComparison::new").unwrap(),
+                &with_flags,
+            )
+            .as_deref(),
+            Some(
+                "for a method on 'pretty_assertions::StrComparison', try: excra 'pretty_assertions::StrComparison' --member new --root '/tmp/my workspace' --package app --target x86_64-unknown-linux-gnu --consumer bin --features unicode-width/cjk --no-default-features --include-dev --include-build --signatures-only"
+            )
+        );
+        assert_eq!(
+            member_owner_hint(&parse_use_line("itertools::Itertools").unwrap(), &plain),
             None
         );
         assert_eq!(
-            member_owner_hint(&parse_use_line("use itertools::Itertools::self;").unwrap()),
+            member_owner_hint(
+                &parse_use_line("use itertools::Itertools::self;").unwrap(),
+                &plain,
+            ),
             None
         );
 
@@ -963,6 +1177,24 @@ mod tests {
         assert_eq!(
             format_missing_members_error("probe::Empty", &["foo"], &[]),
             "member 'foo' not found on 'probe::Empty' (no inherent or trait method sections on this page; trait impls, deref targets, and extension traits are not searched)"
+        );
+        assert_eq!(
+            format_incomplete_members_error(
+                "api::Split",
+                &[
+                    IncompleteMemberMatch {
+                        context: "normal".into(),
+                        missing: vec!["close".into()],
+                        searched_sections: vec![Section::Implementations],
+                    },
+                    IncompleteMemberMatch {
+                        context: "build".into(),
+                        missing: vec!["open".into()],
+                        searched_sections: vec![Section::RequiredMethods],
+                    },
+                ],
+            ),
+            "requested members not all found on any single resolved owner of 'api::Split' (normal: missing 'close' (searched: implementations); build: missing 'open' (searched: required-methods); trait impls, deref targets, and extension traits are not searched)"
         );
     }
 }

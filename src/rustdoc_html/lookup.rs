@@ -24,6 +24,7 @@ use std::rc::Rc;
 pub(crate) enum LookupError {
     MissingCachedPage(PathBuf),
     NoMemberPage(String),
+    NonOwnerBinding(String),
     Other(String),
 }
 
@@ -35,7 +36,9 @@ impl fmt::Display for LookupError {
                 "cached rustdoc HTML page {} is unavailable (missing from documentation cache)",
                 path.display()
             ),
-            Self::NoMemberPage(message) | Self::Other(message) => formatter.write_str(message),
+            Self::NoMemberPage(message) | Self::NonOwnerBinding(message) | Self::Other(message) => {
+                formatter.write_str(message)
+            }
         }
     }
 }
@@ -188,9 +191,8 @@ impl<'a> HtmlLookup<'a> {
             item = self.follow_redirect(&item)?;
             let name = identifier_key(segment);
             if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
-                return Err(LookupError::Other(format!(
-                    "item '{display_path}' has no rustdoc HTML page"
-                )));
+                let message = format!("item '{display_path}' has no rustdoc HTML page");
+                return Err(LookupError::NonOwnerBinding(message));
             }
             let candidates = self.candidates(&item, name.as_ref(), 1)?;
             for (target, _) in candidates.external {
@@ -802,25 +804,33 @@ impl<'a> HtmlLookup<'a> {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .and_then(|stem| stem.strip_prefix("enum."));
-                if is_variant && enum_name != Some(&label) {
-                    candidate.fragment = Some(format!("variant.{label}"));
-                } else if type_only && (is_variant || enum_name != Some(&label)) {
-                    // A chain of aliases or a variant named like its enum is
-                    // ambiguous from the anchor alone. Require a proven parent.
-                    let parent = resolve_source_path(
-                        docs,
-                        &self.source_context,
-                        directory.strip_prefix(docs).expect("page is inside docs"),
-                        false,
-                        vec![name.into()],
-                        1,
-                        &mut HashSet::new(),
+                if is_variant || enum_name != Some(&label) {
+                    // Bare enum re-export labels can name an intermediate alias
+                    // (which may collide with a variant name) or a renamed
+                    // variant. Resolve the source path first so real enum
+                    // aliases are not misread as variants and ambiguous
+                    // variant re-exports fail closed in type-only lookups.
+                    let proven_enum = matches!(
+                        resolve_source_path(
+                            docs,
+                            &self.source_context,
+                            directory.strip_prefix(docs).expect("page is inside docs"),
+                            false,
+                            vec![name.into()],
+                            1,
+                            &mut HashSet::new(),
+                        ),
+                        Some(SourcePath::Local(path))
+                            if path.last().map(String::as_str) == enum_name
                     );
-                    if !matches!(parent, Some(SourcePath::Local(path)) if path.last().map(String::as_str) == enum_name)
-                    {
-                        return Err(LookupError::Other(format!(
-                            "item '{name}' has no rustdoc HTML page for child traversal"
-                        )));
+                    if !proven_enum {
+                        if is_variant && enum_name != Some(&label) {
+                            candidate.fragment = Some(format!("variant.{label}"));
+                        } else if type_only {
+                            return Err(LookupError::NonOwnerBinding(format!(
+                                "item '{name}' has no rustdoc HTML page for child traversal"
+                            )));
+                        }
                     }
                 }
             }

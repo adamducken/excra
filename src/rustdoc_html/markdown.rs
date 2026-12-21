@@ -1135,6 +1135,7 @@ struct MemberRenderState {
     signatures_only: bool,
     plan: MemberMatchPlan,
     cursor: MemberDomCursor,
+    in_declaration: bool,
     in_trait_decl_depth: Option<usize>,
 }
 
@@ -1145,6 +1146,7 @@ impl MemberRenderState {
             signatures_only,
             plan,
             cursor: MemberDomCursor::default(),
+            in_declaration: false,
             in_trait_decl_depth: None,
         }
     }
@@ -1158,7 +1160,9 @@ impl MemberRenderState {
         let has_class = |name: &str| class.split_whitespace().any(|part| part == name);
 
         let Some(content_depth) = self.cursor.content_depth else {
-            self.cursor.try_enter_main_content(ctx);
+            if self.cursor.try_enter_main_content(ctx) {
+                self.in_declaration = true;
+            }
             return VisitResult::Continue;
         };
 
@@ -1171,17 +1175,22 @@ impl MemberRenderState {
                 return VisitResult::Continue;
             }
             if ctx.tag_name == "pre" && has_class("item-decl") {
-                if self.is_trait_page && self.cursor.current_section.is_none() {
+                if self.is_trait_page && self.in_declaration {
                     self.in_trait_decl_depth = Some(ctx.depth);
                     return VisitResult::Continue;
                 }
                 return VisitResult::Skip;
             }
-            if self.cursor.current_section.is_none()
+            if self.in_declaration
                 && ((ctx.tag_name == "span" && has_class("item-info"))
                     || (ctx.tag_name == "div" && has_class("impl-restriction")))
             {
                 return VisitResult::Continue;
+            }
+            if (ctx.tag_name == "details" && (has_class("top-doc") || has_class("big-toggle")))
+                || (ctx.tag_name == "h2" && has_class("section-header"))
+            {
+                self.in_declaration = false;
             }
             if ctx.tag_name == "h2" && has_class("section-header") {
                 if let Some(section) = searchable_section(ctx, has_class)
@@ -1278,9 +1287,10 @@ impl MemberRenderState {
     }
 
     fn visit_element_end(&mut self, ctx: &NodeContext<'_>) {
-        if self.cursor.content_depth == Some(ctx.depth)
-            || self.in_trait_decl_depth == Some(ctx.depth)
-        {
+        if self.cursor.content_depth == Some(ctx.depth) {
+            self.in_declaration = false;
+            self.in_trait_decl_depth = None;
+        } else if self.in_trait_decl_depth == Some(ctx.depth) {
             self.in_trait_decl_depth = None;
         }
         self.cursor.exit(ctx.depth);
@@ -2128,6 +2138,10 @@ pub struct Widget { pub count: usize }</code></pre>
             <div class="main-heading"><h1>Struct <span class="struct">Multi</span></h1><span class="sub-heading"><a class="src" href="../src/demo/lib.rs.html#1">Source</a></span></div>
             <pre class="rust item-decl"><code>pub struct Multi&lt;T&gt; { pub hidden_in_member_view: T }</code></pre>
             <span class="item-info"><div class="stab deprecated">Deprecated struct</div></span>
+            <h2 id="fields" class="fields section-header">Fields<a href="#fields" class="anchor">§</a></h2>
+            <span id="structfield.hidden_in_member_view" class="structfield section-header"><code>hidden_in_member_view: T</code></span>
+            <span class="item-info"><div class="stab deprecated">Deprecated field leak</div></span>
+            <span class="item-info"><div class="stab portability">Field portability leak</div></span>
             <h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2>
             <div id="implementations-list">
                 <section id="impl-empty" class="impl"><h3 class="code-header">impl Empty</h3></section>
@@ -2197,6 +2211,16 @@ pub struct Widget { pub count: usize }</code></pre>
         );
         assert!(!both.content.contains("pub const new"), "{}", both.content);
         assert!(!both.content.contains("pub fn other"), "{}", both.content);
+        assert!(
+            !both.content.contains("Deprecated field leak"),
+            "{}",
+            both.content
+        );
+        assert!(
+            !both.content.contains("Field portability leak"),
+            "{}",
+            both.content
+        );
 
         let sig_only = markdown_members_from_html(
             Path::new("struct.Multi.html"),
@@ -2217,6 +2241,16 @@ pub struct Widget { pub count: usize }</code></pre>
         );
         assert!(
             sig_only.content.contains("Deprecated struct"),
+            "{}",
+            sig_only.content
+        );
+        assert!(
+            !sig_only.content.contains("Deprecated field leak"),
+            "{}",
+            sig_only.content
+        );
+        assert!(
+            !sig_only.content.contains("Field portability leak"),
             "{}",
             sig_only.content
         );
