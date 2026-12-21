@@ -316,6 +316,7 @@ fn run() -> Result<(), String> {
         omitted_sections: Vec<Section>,
         matched_members: Vec<String>,
         searched_sections: Vec<Section>,
+        incomplete_search: Option<String>,
         namespaces: u8,
         unit: cargo_graph::UnitKey,
     }
@@ -905,6 +906,7 @@ fn run() -> Result<(), String> {
                             omitted_sections: page_md.omitted_sections.clone(),
                             matched_members: page_md.matched_members.clone(),
                             searched_sections: page_md.searched_sections.clone(),
+                            incomplete_search: page_md.incomplete_search.clone(),
                             namespaces: matched.namespaces,
                             unit: unit.clone(),
                         });
@@ -981,6 +983,7 @@ fn run() -> Result<(), String> {
                             context: context_label.clone(),
                             missing,
                             searched_sections: entry.searched_sections,
+                            incomplete_search: entry.incomplete_search,
                             direct_features: direct_features.clone(),
                             provider_features,
                             same_unit,
@@ -1343,6 +1346,7 @@ struct IncompleteMemberMatch {
     context: String,
     missing: Vec<String>,
     searched_sections: Vec<Section>,
+    incomplete_search: Option<String>,
     direct_features: Option<UnitFeatureSummary>,
     provider_features: Option<UnitFeatureSummary>,
     same_unit: bool,
@@ -1471,6 +1475,7 @@ fn format_missing_members_error(
     owner: &str,
     missing: &[&str],
     searched_sections: &[Section],
+    incomplete_search: Option<&str>,
     feature_context: Option<&str>,
 ) -> String {
     let subject = if missing.len() == 1 {
@@ -1484,6 +1489,9 @@ fn format_missing_members_error(
         format!("members {list}")
     };
     let mut clauses = vec![format_searched_scope(searched_sections)];
+    if let Some(note) = incomplete_search {
+        clauses.push(note.to_string());
+    }
     clauses.push("trait impls, deref targets, and extension traits are not searched".to_string());
     if let Some(features) = feature_context {
         clauses.push(features.to_string());
@@ -1507,6 +1515,7 @@ fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch
             owner,
             &missing,
             &single.searched_sections,
+            single.incomplete_search.as_deref(),
             features.as_deref(),
         );
     }
@@ -1520,6 +1529,9 @@ fn format_incomplete_members_error(owner: &str, matches: &[IncompleteMemberMatch
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut clauses = vec![format_searched_scope(&entry.searched_sections)];
+            if let Some(note) = &entry.incomplete_search {
+                clauses.push(note.clone());
+            }
             if let Some(features) = format_unit_miss_features(
                 entry.direct_features.as_ref(),
                 entry.provider_features.as_ref(),
@@ -1815,6 +1827,7 @@ mod tests {
                 &["width_cjk"],
                 &[Section::RequiredMethods],
                 None,
+                None,
             ),
             "member 'width_cjk' not found on 'unicode_width::UnicodeWidthChar' (searched: required-methods; trait impls, deref targets, and extension traits are not searched)"
         );
@@ -1824,11 +1837,12 @@ mod tests {
                 &["foo", "bar"],
                 &[Section::Implementations],
                 None,
+                None,
             ),
             "members 'foo', 'bar' not found on 'jiff::Timestamp' (searched: implementations; trait impls, deref targets, and extension traits are not searched)"
         );
         assert_eq!(
-            format_missing_members_error("probe::Empty", &["foo"], &[], None),
+            format_missing_members_error("probe::Empty", &["foo"], &[], None, None),
             "member 'foo' not found on 'probe::Empty' (no inherent or trait method sections on this page; trait impls, deref targets, and extension traits are not searched)"
         );
         assert_eq!(
@@ -1839,6 +1853,7 @@ mod tests {
                         context: "normal".into(),
                         missing: vec!["close".into()],
                         searched_sections: vec![Section::Implementations],
+                        incomplete_search: None,
                         direct_features: None,
                         provider_features: None,
                         same_unit: true,
@@ -1847,6 +1862,7 @@ mod tests {
                         context: "build".into(),
                         missing: vec!["open".into()],
                         searched_sections: vec![Section::RequiredMethods],
+                        incomplete_search: None,
                         direct_features: None,
                         provider_features: None,
                         same_unit: true,
@@ -1955,6 +1971,7 @@ mod tests {
                     context: "normal".into(),
                     missing: vec!["extra".into()],
                     searched_sections: vec![Section::Implementations],
+                    incomplete_search: None,
                     direct_features: Some(direct.clone()),
                     provider_features: Some(provider.clone()),
                     same_unit: false,
@@ -1985,6 +2002,7 @@ mod tests {
                     context: "normal".into(),
                     missing: vec!["serve".into()],
                     searched_sections: vec![Section::Implementations],
+                    incomplete_search: None,
                     direct_features: Some(target_unit.clone()),
                     provider_features: Some(target_unit.clone()),
                     same_unit: true,
@@ -1993,6 +2011,7 @@ mod tests {
                     context: "build".into(),
                     missing: vec!["connect".into()],
                     searched_sections: vec![Section::Implementations],
+                    incomplete_search: None,
                     direct_features: Some(host_unit.clone()),
                     provider_features: Some(host_unit.clone()),
                     same_unit: true,

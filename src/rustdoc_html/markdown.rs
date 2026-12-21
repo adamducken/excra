@@ -1,10 +1,13 @@
-use super::{ResolvedHtml, atomic_write, follow_redirect_with_html, page_kind};
+use super::{
+    ResolvedHtml, atomic_write, attribute, follow_redirect_with_html, local_link, page_kind,
+};
 use crate::imports::identifier_key;
 use crate::sections::{Section, SectionFilter, strip_numeric_id_suffix};
 use html_to_markdown_rs::visitor::{HtmlVisitor, NodeContext, VisitResult};
 use html_to_markdown_rs::{
     CodeBlockStyle, ConversionOptions, HeadingStyle, WhitespaceMode, convert,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -21,6 +24,7 @@ pub(crate) struct PageMarkdown {
     pub(crate) omitted_sections: Vec<Section>,
     pub(crate) matched_members: Vec<String>,
     pub(crate) searched_sections: Vec<Section>,
+    pub(crate) incomplete_search: Option<String>,
 }
 
 fn collect_html_files(
@@ -270,6 +274,7 @@ fn ensure_markdown_content(
             omitted_sections: Vec::new(),
             matched_members: Vec::new(),
             searched_sections: Vec::new(),
+            incomplete_search: None,
         });
     }
     let html = match written.html {
@@ -290,14 +295,20 @@ fn ensure_markdown_content(
                     omitted_sections: Vec::new(),
                     matched_members: Vec::new(),
                     searched_sections: Vec::new(),
+                    incomplete_search: None,
                 });
             }
             ResolvedHtml::Canonical(html) => html,
         },
     };
     if filter.has_members() {
-        let filtered =
-            markdown_members_from_html(page, &html, &filter.members, filter.signatures_only)?;
+        let filtered = markdown_members_from_html_in_docs(
+            Some(docs),
+            page,
+            &html,
+            &filter.members,
+            filter.signatures_only,
+        )?;
         return Ok(PageMarkdown {
             markdown: written.markdown,
             content: filtered.content,
@@ -306,6 +317,7 @@ fn ensure_markdown_content(
             omitted_sections: Vec::new(),
             matched_members: filtered.matched_members,
             searched_sections: filtered.searched_sections,
+            incomplete_search: filtered.incomplete_search,
         });
     }
     let filtered = markdown_sections_from_html(page, &html, filter)?;
@@ -317,6 +329,7 @@ fn ensure_markdown_content(
         omitted_sections: filtered.omitted_sections,
         matched_members: Vec::new(),
         searched_sections: Vec::new(),
+        incomplete_search: None,
     })
 }
 
@@ -333,6 +346,7 @@ struct MemberMarkdown {
     included_sections: Vec<Section>,
     matched_members: Vec<String>,
     searched_sections: Vec<Section>,
+    incomplete_search: Option<String>,
 }
 
 fn markdown_content_from_html(page: &Path, html: &str) -> Result<String, String> {
@@ -415,17 +429,30 @@ fn markdown_sections_from_html(
     })
 }
 
+#[cfg(test)]
 fn markdown_members_from_html(
     page: &Path,
     html: &str,
     members: &[String],
     signatures_only: bool,
 ) -> Result<MemberMarkdown, String> {
-    let main = html
+    markdown_members_from_html_in_docs(None, page, html, members, signatures_only)
+}
+
+fn markdown_members_from_html_in_docs(
+    docs: Option<&Path>,
+    page: &Path,
+    html: &str,
+    members: &[String],
+    signatures_only: bool,
+) -> Result<MemberMarkdown, String> {
+    let raw_main = html
         .split_once("<main>")
         .and_then(|(_, main)| main.rsplit_once("</main>").map(|(content, _)| content))
         .ok_or_else(|| format!("{} has no rustdoc main content", page.display()))?;
-    let plan = scan_member_matches(page, main, members)?;
+    let (extra_impls, incomplete_search) = load_type_alias_inherent_impls(docs, page, html);
+    let main = inject_type_alias_impls(raw_main, &extra_impls);
+    let plan = scan_member_matches(page, &main, members)?;
     if !plan.saw_main_content {
         return Err(format!(
             "{} has no rustdoc main-content section",
@@ -444,6 +471,7 @@ fn markdown_members_from_html(
             included_sections: Vec::new(),
             matched_members,
             searched_sections: plan.searched_sections,
+            incomplete_search,
         });
     }
     let included_sections = plan
@@ -474,7 +502,7 @@ fn markdown_members_from_html(
         visitor: Some(visitor_handle),
         ..Default::default()
     };
-    let mut content = convert(main, options)
+    let mut content = convert(&main, options)
         .map_err(|error| format!("cannot convert {}: {error}", page.display()))?
         .content
         .ok_or_else(|| format!("no Markdown returned for {}", page.display()))?;
@@ -493,7 +521,330 @@ fn markdown_members_from_html(
         included_sections,
         matched_members,
         searched_sections,
+        incomplete_search,
     })
+}
+
+struct TypeImplScript {
+    src: Option<String>,
+    self_path: String,
+}
+
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_rustdoc_vars(html: &str) -> (Option<String>, String) {
+    let mut rest = html;
+    while let Some(pos) = rest.find("<meta ") {
+        let after = &rest[pos..];
+        let Some(end) = find_tag_end(after, 6) else {
+            break;
+        };
+        let attrs = &after[6..end];
+        if attribute(attrs, "name") == Some("rustdoc-vars") {
+            let current_crate = attribute(attrs, "data-current-crate").map(str::to_string);
+            let root_path = attribute(attrs, "data-root-path")
+                .unwrap_or_default()
+                .to_string();
+            return (current_crate, root_path);
+        }
+        rest = &after[end + 1..];
+    }
+    (None, String::new())
+}
+
+fn extract_type_impl_scripts(html: &str) -> Vec<TypeImplScript> {
+    let mut scripts = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find("<script") {
+        let after = &rest[pos..];
+        let Some(end) = find_tag_end(after, 7) else {
+            break;
+        };
+        let attrs = &after[7..end];
+        if let Some(self_path) = attribute(attrs, "data-self-path")
+            && !self_path.is_empty()
+        {
+            scripts.push(TypeImplScript {
+                src: attribute(attrs, "src").map(str::to_string),
+                self_path: self_path.to_string(),
+            });
+        }
+        rest = &after[end + 1..];
+    }
+    scripts
+}
+
+fn rewrite_relative_hrefs(html: &str, root_path: &str) -> String {
+    if root_path.is_empty() {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"") {
+        let value_start = pos + "href=\"".len();
+        out.push_str(&rest[..value_start]);
+        let after = &rest[value_start..];
+        let Some(value_end) = after.find('"') else {
+            out.push_str(after);
+            return out;
+        };
+        let href = &after[..value_end];
+        let is_relative = !href.is_empty()
+            && !href.starts_with('#')
+            && !href.starts_with('/')
+            && !href.contains("://")
+            && !href.starts_with("mailto:");
+        if is_relative {
+            out.push_str(root_path);
+        }
+        out.push_str(href);
+        out.push('"');
+        rest = &after[value_end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_type_impl_js(
+    js: &str,
+    current_crate: &str,
+    self_path: &str,
+    root_path: &str,
+) -> Result<Vec<String>, String> {
+    let (json_start, expect_close_paren) =
+        if let Some((_, rest)) = js.split_once("Object.fromEntries(") {
+            (rest.trim_start(), true)
+        } else if let Some((_, rest)) = js.split_once("var type_impls =") {
+            (rest.trim_start(), false)
+        } else {
+            return Err("unrecognized rustdoc type-alias data format".into());
+        };
+    let mut stream =
+        serde_json::Deserializer::from_str(json_start).into_iter::<serde_json::Value>();
+    let value = stream
+        .next()
+        .ok_or_else(|| "empty rustdoc type-alias data payload".to_string())?
+        .map_err(|error| format!("invalid rustdoc type-alias JSON: {error}"))?;
+    let trailing = json_start[stream.byte_offset()..].trim_start();
+    if expect_close_paren && !trailing.starts_with(')') {
+        return Err("malformed Object.fromEntries payload in type-alias data".into());
+    }
+    let crate_impls = match &value {
+        serde_json::Value::Array(entries) => {
+            let mut matched = None;
+            for entry in entries {
+                let pair = entry
+                    .as_array()
+                    .filter(|arr| arr.len() == 2)
+                    .ok_or_else(|| "unexpected entry shape in type-alias data".to_string())?;
+                let crate_name = pair[0]
+                    .as_str()
+                    .ok_or_else(|| "non-string crate name in type-alias data".to_string())?;
+                let impls = pair[1]
+                    .as_array()
+                    .ok_or_else(|| "non-array impl list in type-alias data".to_string())?;
+                if crate_name == current_crate {
+                    matched = Some(impls);
+                }
+            }
+            matched
+        }
+        serde_json::Value::Object(map) => match map.get(current_crate) {
+            Some(entry) => Some(
+                entry
+                    .as_array()
+                    .ok_or_else(|| "non-array impl list in type-alias data".to_string())?,
+            ),
+            None => None,
+        },
+        _ => return Err("unexpected root value in type-alias data".into()),
+    };
+    let Some(crate_impls) = crate_impls else {
+        return Ok(Vec::new());
+    };
+    let mut snippets = Vec::new();
+    for record in crate_impls {
+        let fields = record
+            .as_array()
+            .filter(|arr| arr.len() >= 3)
+            .ok_or_else(|| "unexpected impl record shape in type-alias data".to_string())?;
+        let html = fields[0]
+            .as_str()
+            .ok_or_else(|| "non-string impl HTML in type-alias data".to_string())?;
+        let is_trait = match &fields[1] {
+            serde_json::Value::String(_) => true,
+            serde_json::Value::Number(_)
+            | serde_json::Value::Null
+            | serde_json::Value::Bool(false) => false,
+            _ => return Err("unexpected impl kind marker in type-alias data".into()),
+        };
+        let mut applies = false;
+        for target in &fields[2..] {
+            let target_path = target
+                .as_str()
+                .ok_or_else(|| "non-string alias path in type-alias data".to_string())?;
+            if target_path == self_path {
+                applies = true;
+            }
+        }
+        if !is_trait && applies {
+            snippets.push(rewrite_relative_hrefs(html, root_path));
+        }
+    }
+    Ok(snippets)
+}
+
+fn load_type_alias_inherent_impls(
+    docs: Option<&Path>,
+    page: &Path,
+    html: &str,
+) -> (Vec<String>, Option<String>) {
+    let scripts = extract_type_impl_scripts(html);
+    if scripts.is_empty() {
+        return (Vec::new(), None);
+    }
+    let (meta_crate, root_path) = extract_rustdoc_vars(html);
+    let mut snippets = Vec::new();
+    let mut issues = Vec::new();
+    for script in scripts {
+        let Some(src) = script.src.as_deref() else {
+            issues.push("type-alias script tag missing src attribute".to_string());
+            continue;
+        };
+        let Some(docs_root) = docs else {
+            issues.push(format!(
+                "cannot resolve type-alias data '{src}' without docs root"
+            ));
+            continue;
+        };
+        let Some(parent) = page.parent() else {
+            issues.push(format!("cannot resolve type-alias data '{src}'"));
+            continue;
+        };
+        let resolved = match local_link(docs_root, parent, src) {
+            Ok(item) => item.page,
+            Err(error) => {
+                issues.push(error);
+                continue;
+            }
+        };
+        let js = match fs::read_to_string(&resolved) {
+            Ok(content) => content,
+            Err(error) => {
+                issues.push(format!("cannot read {}: {error}", resolved.display()));
+                continue;
+            }
+        };
+        let current_crate = meta_crate
+            .as_deref()
+            .or_else(|| script.self_path.split("::").next())
+            .unwrap_or_default();
+        match parse_type_impl_js(&js, current_crate, &script.self_path, &root_path) {
+            Ok(found) => snippets.extend(found),
+            Err(error) => issues.push(error),
+        }
+    }
+    let incomplete = (!issues.is_empty()).then(|| {
+        format!(
+            "incomplete search: type-alias implementation data could not be read ({})",
+            issues.join("; ")
+        )
+    });
+    (snippets, incomplete)
+}
+
+fn find_matching_close_tag(html: &str, open_tag_end: usize, tag_name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open_tag_end;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            let end = html[i + 4..].find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        let closing = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let end = find_tag_end(html, name_start)?;
+        if bytes.len() >= name_start + tag_bytes.len()
+            && bytes[name_start..name_start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+            && bytes
+                .get(name_start + tag_bytes.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            if closing {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            } else if !html[name_start..end].trim_end().ends_with('/') {
+                depth += 1;
+            }
+        }
+        i = end + 1;
+    }
+    None
+}
+
+fn inject_type_alias_impls<'a>(main: &'a str, snippets: &[String]) -> Cow<'a, str> {
+    if snippets.is_empty() {
+        return Cow::Borrowed(main);
+    }
+    let joined = snippets.concat();
+    if let Some(div_pos) = main.find("<div id=\"implementations-list\"")
+        && let Some(open_end_rel) = find_tag_end(&main[div_pos..], 4)
+        && let Some(close_pos) = find_matching_close_tag(main, div_pos + open_end_rel + 1, "div")
+    {
+        let mut out = String::with_capacity(main.len() + joined.len());
+        out.push_str(&main[..close_pos]);
+        out.push_str(&joined);
+        out.push_str(&main[close_pos..]);
+        return Cow::Owned(out);
+    }
+    if let Some(sec_pos) = main.find("<section id=\"main-content\"")
+        && let Some(open_end_rel) = find_tag_end(&main[sec_pos..], 8)
+    {
+        let body_start = sec_pos + open_end_rel + 1;
+        let insert_at = main[body_start..]
+            .find("<h2 id=\"trait-implementations\"")
+            .or_else(|| main[body_start..].find("<script"))
+            .map(|rel| body_start + rel)
+            .or_else(|| find_matching_close_tag(main, body_start, "section"));
+        if let Some(pos) = insert_at {
+            let block = format!(
+                "<h2 id=\"implementations\" class=\"section-header\">Implementations<a href=\"#implementations\" class=\"anchor\">§</a></h2><div id=\"implementations-list\">{joined}</div>"
+            );
+            let mut out = String::with_capacity(main.len() + block.len());
+            out.push_str(&main[..pos]);
+            out.push_str(&block);
+            out.push_str(&main[pos..]);
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(main)
 }
 
 fn scan_member_matches(
@@ -2598,5 +2949,127 @@ pub struct Widget { pub count: usize }</code></pre>
         // Inline code span handles backticks safely.
         assert_eq!(inline_code_span("SpanTraceStatus"), "`SpanTraceStatus`");
         assert_eq!(inline_code_span("`quoted`"), "`` `quoted` ``");
+    }
+
+    #[test]
+    fn type_alias_inherent_impl_loader_parses_data_filters_traits_and_discloses_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path();
+        let crate_dir = docs.join("demo");
+        let js_dir = docs.join("type.impl/demo");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&js_dir).unwrap();
+
+        let inherent_str = r##"<details class="toggle implementors-toggle" open><summary><section id="impl-Generic%3CString%3E" class="impl"><a class="src rightside" href="src/demo/lib.rs.html#1">Source</a><h3 class="code-header">impl <a class="struct" href="demo/struct.Generic.html" title="struct demo::Generic">Generic</a>&lt;String&gt;</h3></section></summary><div class="impl-items"><details class="toggle method-toggle" open><summary><section id="method.only_str" class="method"><h4 class="code-header">pub fn <a href="#method.only_str" class="fn">only_str</a>(&amp;self) -&gt; &amp;str</h4></section></summary><div class="docblock"><p>String specialization.</p></div></details></div></details>"##;
+        let inherent_u32 = r##"<details class="toggle implementors-toggle" open><summary><section id="impl-Generic%3Cu32%3E" class="impl"><h3 class="code-header">impl Generic&lt;u32&gt;</h3></section></summary><div class="impl-items"><section id="method.only_u32" class="method"><h4 class="code-header">pub fn <a href="#method.only_u32" class="fn">only_u32</a>(&amp;self) -&gt; u32</h4></section></div></details>"##;
+        let trait_clone = r##"<details class="toggle implementors-toggle" open><summary><section id="impl-Clone" class="impl"><h3 class="code-header">impl Clone for Generic&lt;String&gt;</h3></section></summary><div class="impl-items"><section id="method.clone" class="method"><h4 class="code-header">fn <a href="#method.clone" class="fn">clone</a>(&amp;self) -&gt; Self</h4></section></div></details>"##;
+
+        let js_payload = serde_json::json!([[
+            "demo",
+            [
+                [inherent_str, 0, "demo::Str"],
+                [inherent_u32, 0, "demo::Num"],
+                [trait_clone, "Clone", "demo::Str"]
+            ]
+        ]]);
+        let js_path = js_dir.join("struct.Generic.js");
+        fs::write(
+            &js_path,
+            format!(
+                "(function() {{\n    var type_impls = Object.fromEntries({js_payload});\n}})()\n"
+            ),
+        )
+        .unwrap();
+
+        let page_path = crate_dir.join("type.Str.html");
+        let html_no_static_list = r#"<html><head><meta name="rustdoc-vars" data-root-path="../" data-current-crate="demo"></head><body><main><div class="width-limiter"><section id="main-content" class="content"><div class="main-heading"><h1>Type Alias <span class="type">Str</span></h1></div><pre class="rust item-decl"><code>pub type Str = Generic&lt;String&gt;;</code></pre><script src="../type.impl/demo/struct.Generic.js" data-self-path="demo::Str" async></script></section></div></main></body></html>"#;
+
+        let found = markdown_members_from_html_in_docs(
+            Some(docs),
+            &page_path,
+            html_no_static_list,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.matched_members, vec!["only_str"]);
+        assert_eq!(found.searched_sections, vec![Section::Implementations]);
+        assert!(found.incomplete_search.is_none());
+        assert!(
+            found.content.contains("pub fn only_str(&self) -> &str")
+                && found.content.contains("../src/demo/lib.rs.html#1")
+                && found
+                    .content
+                    .contains("- `Generic` -> `struct demo::Generic`"),
+            "{}",
+            found.content
+        );
+
+        // Incompatible specialized impl and trait impl are excluded.
+        let excluded = markdown_members_from_html_in_docs(
+            Some(docs),
+            &page_path,
+            html_no_static_list,
+            &["only_u32".into(), "clone".into()],
+            false,
+        )
+        .unwrap();
+        assert!(excluded.matched_members.is_empty());
+        assert!(excluded.incomplete_search.is_none());
+
+        // Plain object format (`var type_impls = {...};`) also parses as data.
+        let obj_js = format!(
+            "var type_impls = {};",
+            serde_json::json!({"demo": [[inherent_str, null, "demo::Str"]]})
+        );
+        let parsed_obj = parse_type_impl_js(&obj_js, "demo", "demo::Str", "../").unwrap();
+        assert_eq!(parsed_obj.len(), 1);
+        assert!(parsed_obj[0].contains("../src/demo/lib.rs.html#1"));
+
+        // Corrupt/unrecognized companion file discloses incomplete search.
+        fs::write(&js_path, "not valid rustdoc type impls").unwrap();
+        let corrupt = markdown_members_from_html_in_docs(
+            Some(docs),
+            &page_path,
+            html_no_static_list,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert!(corrupt.matched_members.is_empty());
+        assert!(
+            corrupt
+                .incomplete_search
+                .as_deref()
+                .is_some_and(|msg| msg.contains("incomplete search") && msg.contains("type-alias")),
+            "{:?}",
+            corrupt.incomplete_search
+        );
+
+        // Path escaping docs root or missing src discloses incomplete search.
+        let escape_html = r#"<html><head><meta name="rustdoc-vars" data-root-path="../" data-current-crate="demo"></head><body><main><div class="width-limiter"><section id="main-content" class="content"><script src="../../../outside.js" data-self-path="demo::Str"></script><script data-self-path="demo::Str"></script></section></div></main></body></html>"#;
+        let escaped = markdown_members_from_html_in_docs(
+            Some(docs),
+            &page_path,
+            escape_html,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert!(escaped.incomplete_search.is_some());
+
+        // Error cases in parse_type_impl_js.
+        for bad in [
+            "Object.fromEntries(not_json);",
+            "Object.fromEntries([123]);",
+            "Object.fromEntries([[1, []]]);",
+            "Object.fromEntries([[\"demo\", [[\"html\", {}, \"demo::Str\"]]]]);",
+            "Object.fromEntries([[\"demo\", []]]",
+        ] {
+            assert!(
+                parse_type_impl_js(bad, "demo", "demo::Str", "").is_err(),
+                "{bad}"
+            );
+        }
     }
 }

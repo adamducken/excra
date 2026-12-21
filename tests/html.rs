@@ -9373,114 +9373,6 @@ pub trait Runner: SuperMarker {
 }
 
 #[test]
-fn inactive_custom_library_hints_and_transitive_feature_suggestions_are_accurate() {
-    // EX-16 + EX-17:
-    // - Optional and platform-gated deps with custom [lib] name = "alias" index hints under `alias`,
-    //   while explicit Cargo dependency rename indexes under the rename.
-    // - Transitive enabling features are suggested; suppressed bare names and weak forwarding are not.
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"plat-dep\", \"ren-dep\"]\nresolver = \"2\"\n",
-    )
-    .unwrap();
-    member(
-        root,
-        "dep",
-        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"alias\"\n[features]\nopt_feat = []\n",
-        "pub struct Named;\n",
-    );
-    member(
-        root,
-        "plat-dep",
-        "[package]\nname = \"plat-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"plat_alias\"\n",
-        "pub struct Plat;\n",
-    );
-    member(
-        root,
-        "ren-dep",
-        "[package]\nname = \"ren-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"ignored_lib\"\n",
-        "pub struct Renamed;\n",
-    );
-    let opposite_target = if cfg!(windows) {
-        "cfg(unix)"
-    } else {
-        "cfg(windows)"
-    };
-    member(
-        root,
-        "app",
-        &format!(
-            r#"
-[package]
-name = "app"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-dep = {{ path = "../dep", optional = true }}
-explicit_ren = {{ package = "ren-dep", path = "../ren-dep", optional = true }}
-[target.'{opposite_target}'.dependencies]
-plat-dep = {{ path = "../plat-dep" }}
-[features]
-dep = []
-unrelated = ["dep"]
-weak = ["dep?/opt_feat"]
-enable = ["dep:dep"]
-public = ["enable"]
-enable_ren = ["dep:explicit_ren"]
-"#
-        ),
-        "",
-    );
-    success(
-        Command::new("cargo")
-            .args(["generate-lockfile", "--offline"])
-            .current_dir(root)
-            .output()
-            .unwrap(),
-    );
-
-    // Custom [lib] name `alias`: suggests `enable` and `public`, never `unrelated` or `weak`.
-    let alias_err = failure(query(root, "alias::Named", &[]));
-    assert!(
-        alias_err.contains("`--features enable`")
-            && alias_err.contains("`--features public`")
-            && !alias_err.contains("unrelated")
-            && !alias_err.contains("weak"),
-        "{alias_err}"
-    );
-    // Package name `dep` (wrong import name) must not suggest `--features enable`.
-    let dep_err = failure(query(root, "dep::Named", &[]));
-    assert!(
-        !dep_err.contains("optional dependency"),
-        "wrong import name must not get optional hint: {dep_err}"
-    );
-    // Retrying with `--features public` succeeds.
-    let ok = success(query(
-        root,
-        "alias::Named",
-        &["--features", "public", "--section", "declaration"],
-    ));
-    assert!(ok.contains("pub struct Named;"), "{ok}");
-
-    // Platform-gated custom [lib] name `plat_alias` reports target hint under `plat_alias`.
-    let plat_err = failure(query(root, "plat_alias::Plat", &[]));
-    assert!(
-        plat_err.contains(opposite_target) && plat_err.contains("--target"),
-        "{plat_err}"
-    );
-    let plat_pkg_err = failure(query(root, "plat_dep::Plat", &[]));
-    assert!(!plat_pkg_err.contains("--target"), "{plat_pkg_err}");
-
-    // Explicit Cargo dependency rename indexes under `explicit_ren`, not `ignored_lib`.
-    let ren_err = failure(query(root, "explicit_ren::Renamed", &[]));
-    assert!(ren_err.contains("`--features enable_ren`"), "{ren_err}");
-    let ignored_err = failure(query(root, "ignored_lib::Renamed", &[]));
-    assert!(!ignored_err.contains("enable_ren"), "{ignored_err}");
-}
-
-#[test]
 fn build_dependency_profile_applies_build_override_and_package_overrides() {
     // EX-08: Build dependencies and their transitive closure use effective
     // [profile.dev.build-override], overridden by specific [profile.dev.package.<spec>].
@@ -9940,6 +9832,114 @@ fn excra_lets_cargo_initialize_fresh_target_dir_without_tagging_preexisting_dirs
 }
 
 #[test]
+fn inactive_custom_library_hints_and_transitive_feature_suggestions_are_accurate() {
+    // EX-16 + EX-17:
+    // - Optional and platform-gated deps with custom [lib] name = "alias" index hints under `alias`,
+    //   while explicit Cargo dependency rename indexes under the rename.
+    // - Transitive enabling features are suggested; suppressed bare names and weak forwarding are not.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"plat-dep\", \"ren-dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"alias\"\n[features]\nopt_feat = []\n",
+        "pub struct Named;\n",
+    );
+    member(
+        root,
+        "plat-dep",
+        "[package]\nname = \"plat-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"plat_alias\"\n",
+        "pub struct Plat;\n",
+    );
+    member(
+        root,
+        "ren-dep",
+        "[package]\nname = \"ren-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"ignored_lib\"\n",
+        "pub struct Renamed;\n",
+    );
+    let opposite_target = if cfg!(windows) {
+        "cfg(unix)"
+    } else {
+        "cfg(windows)"
+    };
+    member(
+        root,
+        "app",
+        &format!(
+            r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+dep = {{ path = "../dep", optional = true }}
+explicit_ren = {{ package = "ren-dep", path = "../ren-dep", optional = true }}
+[target.'{opposite_target}'.dependencies]
+plat-dep = {{ path = "../plat-dep" }}
+[features]
+dep = []
+unrelated = ["dep"]
+weak = ["dep?/opt_feat"]
+enable = ["dep:dep"]
+public = ["enable"]
+enable_ren = ["dep:explicit_ren"]
+"#
+        ),
+        "",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Custom [lib] name `alias`: suggests `enable` and `public`, never `unrelated` or `weak`.
+    let alias_err = failure(query(root, "alias::Named", &[]));
+    assert!(
+        alias_err.contains("`--features enable`")
+            && alias_err.contains("`--features public`")
+            && !alias_err.contains("unrelated")
+            && !alias_err.contains("weak"),
+        "{alias_err}"
+    );
+    // Package name `dep` (wrong import name) must not suggest `--features enable`.
+    let dep_err = failure(query(root, "dep::Named", &[]));
+    assert!(
+        !dep_err.contains("optional dependency"),
+        "wrong import name must not get optional hint: {dep_err}"
+    );
+    // Retrying with `--features public` succeeds.
+    let ok = success(query(
+        root,
+        "alias::Named",
+        &["--features", "public", "--section", "declaration"],
+    ));
+    assert!(ok.contains("pub struct Named;"), "{ok}");
+
+    // Platform-gated custom [lib] name `plat_alias` reports target hint under `plat_alias`.
+    let plat_err = failure(query(root, "plat_alias::Plat", &[]));
+    assert!(
+        plat_err.contains(opposite_target) && plat_err.contains("--target"),
+        "{plat_err}"
+    );
+    let plat_pkg_err = failure(query(root, "plat_dep::Plat", &[]));
+    assert!(!plat_pkg_err.contains("--target"), "{plat_pkg_err}");
+
+    // Explicit Cargo dependency rename indexes under `explicit_ren`, not `ignored_lib`.
+    let ren_err = failure(query(root, "explicit_ren::Renamed", &[]));
+    assert!(ren_err.contains("`--features enable_ren`"), "{ren_err}");
+    let ignored_err = failure(query(root, "ignored_lib::Renamed", &[]));
+    assert!(!ignored_err.contains("enable_ren"), "{ignored_err}");
+}
+
+#[test]
 fn extern_crate_alias_resolution_and_fail_closed_when_source_unavailable() {
     // EX-02: Root `extern crate real as wrong;` must resolve to `real` under
     // binding-neutral crate cfg_attr, and fail closed (never return `wrong`)
@@ -10393,4 +10393,125 @@ pub mod hidden_mod {
         &["--section", "declaration"],
     ));
     assert!(secret.contains("pub code: u32"), "{secret}");
+}
+
+#[test]
+fn type_alias_member_lookup_reads_applicable_inherent_impls_and_discloses_unreadable_data() {
+    // EX-15: Locked `toml::Table --member insert` and local specialized type alias
+    // with matching generic/specialized impls, excluded incompatible/trait impls,
+    // and incomplete-search disclosure when companion data is unreadable.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let toml_insert = success(
+        Command::new(env!("CARGO_BIN_EXE_excra"))
+            .args(["toml::Table", "--member", "insert"])
+            .current_dir(repo_root)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        toml_insert.contains("members: insert")
+            && toml_insert.contains("pub fn insert(")
+            && toml_insert.contains("`Map` -> `struct toml::map::Map`"),
+        "{toml_insert}"
+    );
+    let toml_clone = failure(
+        Command::new(env!("CARGO_BIN_EXE_excra"))
+            .args(["toml::Table", "--member", "clone"])
+            .current_dir(repo_root)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        toml_clone.contains("member 'clone' not found"),
+        "{toml_clone}"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+#[derive(Clone)]
+pub struct Generic<T>(pub T);
+
+impl<T> Generic<T> {
+    pub fn generic_len(&self) -> usize { 1 }
+}
+
+impl Generic<String> {
+    pub fn only_str(&self) -> &str { &self.0 }
+}
+
+impl Generic<u32> {
+    pub fn only_u32(&self) -> u32 { self.0 }
+}
+
+pub type Str = Generic<String>;
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(s: &dep::Str) -> (&str, usize) { (s.only_str(), s.generic_len()) }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let str_method = success(query(
+        root,
+        "dep::Str",
+        &["--member", "only_str,generic_len", "--signatures-only"],
+    ));
+    assert!(
+        str_method.contains("pub fn only_str(&self) -> &str")
+            && str_method.contains("pub fn generic_len(&self) -> usize"),
+        "{str_method}"
+    );
+
+    let wrong_spec = failure(query(root, "dep::Str", &["--member", "only_u32"]));
+    assert!(
+        wrong_spec.contains("member 'only_u32' not found")
+            && !wrong_spec.contains("incomplete search"),
+        "{wrong_spec}"
+    );
+
+    let trait_impl = failure(query(root, "dep::Str", &["--member", "clone"]));
+    assert!(
+        trait_impl.contains("member 'clone' not found"),
+        "{trait_impl}"
+    );
+
+    // Corrupt companion type.impl JS in place and verify incomplete-search disclosure.
+    let source_path = paths(&str_method, "source: ").remove(0);
+    let js_path = source_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("type.impl/dep/struct.Generic.js");
+    assert!(
+        js_path.is_file(),
+        "expected companion JS at {}",
+        js_path.display()
+    );
+    fs::write(&js_path, "corrupted non-json payload").unwrap();
+
+    let corrupt_err = failure(query(root, "dep::Str", &["--member", "only_str"]));
+    assert!(
+        corrupt_err.contains("incomplete search: type-alias implementation data could not be read"),
+        "{corrupt_err}"
+    );
 }
