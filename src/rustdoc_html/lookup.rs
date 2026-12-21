@@ -1,10 +1,10 @@
 use super::page::{ParsedPage, Reexport, extract_item_decl, item_namespaces, parse_reexport_code};
 use super::source::{
-    ImportKind, ItemIdentity, SourceBindings, SourcePath, declared_reexport,
+    ImportKind, ItemIdentity, SourceBindings, SourcePath, complete_for_name, declared_reexport,
     inlined_external_module, item_identity, omitted_source_glob_namespaces, reexport_targets,
     resolve_source_path, source_bindings, source_glob_bindings, source_struct_namespaces,
 };
-use super::syntax::{SourceContext, contains_glob, documented, module_items, plain_attributes};
+use super::syntax::{SourceContext, contains_glob, documented, module_items};
 use super::{
     ExternalCrate, HtmlItem, is_external_url, kind_namespace, local_link, missing_local_page,
     normalize_lexically, page_kind, read_html,
@@ -92,6 +92,7 @@ struct Bindings {
     globs: Vec<Option<String>>,
     shadowed: u8,
     uncertain_documented: u8,
+    uncertain_explicit: u8,
     unavailable: u8,
     source_complete: u8,
 }
@@ -549,6 +550,7 @@ impl<'a> HtmlLookup<'a> {
                 globs,
                 shadowed,
                 uncertain_documented,
+                uncertain_explicit,
                 unavailable: omitted_public,
                 source_complete,
             } = match self.bindings(&item, name, namespaces, item != *root) {
@@ -591,7 +593,7 @@ impl<'a> HtmlLookup<'a> {
                 let active = binding_namespaces & namespaces;
                 if active != 0 {
                     matched_namespaces |= active;
-                    uncertain_match |= active & uncertain != 0;
+                    uncertain_match |= active & (uncertain | uncertain_explicit) != 0;
                     *candidates.entry(item).or_default() |= active;
                 }
             }
@@ -893,7 +895,7 @@ impl<'a> HtmlLookup<'a> {
         {
             let items = module_items.items();
             source = source_bindings(docs, &self.source_context, &module, items, name, relevant);
-            if source.glob_count > globs.len() {
+            if source.glob_count > globs.len() || source.has_opaque_glob {
                 // Rustdoc lists inlined glob items as ordinary rows, even when
                 // a private declaration or a named re-export takes precedence.
                 let (ordinary, named) = bindings.split_at_mut(ordinary_bindings);
@@ -981,6 +983,7 @@ impl<'a> HtmlLookup<'a> {
             globs,
             shadowed: (source.shadowed & relevant) | (visible & !inline_glob),
             uncertain_documented: source.uncertain_documented & relevant,
+            uncertain_explicit: inline_glob & !source.complete,
             unavailable: source.public,
             source_complete: source.complete,
         })
@@ -1005,11 +1008,7 @@ impl<'a> HtmlLookup<'a> {
         mut segments: Vec<String>,
     ) -> Option<Option<Vec<String>>> {
         let root_name = relative.iter().next()?.to_str()?;
-        let Some((_, root_items)) =
-            module_items(self.docs, &self.source_context, Path::new(root_name))
-        else {
-            return Some(Some(segments));
-        };
+        let (_, root_items) = module_items(self.docs, &self.source_context, Path::new(root_name))?;
         let mut crates = root_items.items().iter().filter_map(|item| match item {
             syn::Item::ExternCrate(ec)
                 if identifier_key(
@@ -1024,10 +1023,15 @@ impl<'a> HtmlLookup<'a> {
             _ => None,
         });
         let Some(external) = crates.next() else {
+            if !self.source_context.extern_crates.contains(&segments[0])
+                && !self.source_context.complete_items(root_items.items())
+            {
+                return None;
+            }
             return Some(Some(segments));
         };
         if crates.next().is_some()
-            || !plain_attributes(&external.attrs)
+            || !self.source_context.plain_attributes(&external.attrs)
             || self.source_context.enabled(&external.attrs) != Some(true)
         {
             return None;
@@ -1046,35 +1050,49 @@ impl<'a> HtmlLookup<'a> {
         target_unit: &UnitKey,
         target_path: &[String],
         requested: u8,
-    ) -> u8 {
+    ) -> Option<u8> {
         if target_path.is_empty() {
-            return requested & 1;
+            return Some(requested & 1);
         }
-        let Some((module, module_items)) = module_items(self.docs, &self.source_context, relative)
-        else {
-            return requested;
-        };
-        let Some(parent_unit) = self.source_context.unit.as_ref() else {
-            return requested;
-        };
+        let (module, module_items) = module_items(self.docs, &self.source_context, relative)?;
+        let parent_unit = self.source_context.unit.as_ref()?;
         let mut found_mask = 0u8;
         let mut found_any = false;
         for ast_item in module_items.items() {
             let syn::Item::Use(use_item) = ast_item else {
                 continue;
             };
-            if !documented(&use_item.vis, &use_item.attrs)
-                || !plain_attributes(&use_item.attrs)
-                || self.source_context.enabled(&use_item.attrs) != Some(true)
-            {
-                continue;
-            }
             let mut targets = Vec::new();
             reexport_targets(&use_item.tree, &mut Vec::new(), name, &mut targets);
-            for (kind, src_path) in targets {
-                if kind == ImportKind::Glob {
+            let non_glob: Vec<_> = targets
+                .into_iter()
+                .filter(|(kind, _)| *kind != ImportKind::Glob)
+                .collect();
+            if non_glob.is_empty() {
+                continue;
+            }
+            if !self.source_context.plain_attributes(&use_item.attrs) {
+                if matches!(use_item.vis, syn::Visibility::Public(_))
+                    && self.source_context.enabled(&use_item.attrs) != Some(false)
+                {
+                    return None;
+                }
+                continue;
+            }
+            match self.source_context.enabled(&use_item.attrs) {
+                Some(false) => continue,
+                None => {
+                    if documented(&use_item.vis, &use_item.attrs) {
+                        return None;
+                    }
                     continue;
                 }
+                Some(true) => {}
+            }
+            if !documented(&use_item.vis, &use_item.attrs) {
+                continue;
+            }
+            for (kind, src_path) in non_glob {
                 let allowed = kind.namespaces() & requested;
                 if allowed == 0 {
                     continue;
@@ -1119,7 +1137,21 @@ impl<'a> HtmlLookup<'a> {
                 }
             }
         }
-        if found_any { found_mask } else { requested }
+        if !found_any {
+            return None;
+        }
+        if found_mask != requested
+            && !complete_for_name(
+                &self.source_context,
+                &module,
+                module_items.items(),
+                name,
+                requested & !found_mask,
+            )
+        {
+            return None;
+        }
+        Some(found_mask)
     }
 
     fn resolve_external_reexport(
@@ -1162,7 +1194,7 @@ impl<'a> HtmlLookup<'a> {
         let crate_name = segments.first()?;
         let unit = self.lookup_external_unit(parent_unit, crate_name)?;
         let tail = &segments[1..];
-        let ext_ns = self.external_reexport_namespaces(relative, name, &unit, tail, namespaces);
+        let ext_ns = self.external_reexport_namespaces(relative, name, &unit, tail, namespaces)?;
         Some((
             ExternalTarget {
                 unit,

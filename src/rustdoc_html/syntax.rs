@@ -56,6 +56,7 @@ pub(super) struct SourceContext {
     pub(super) edition_2015: bool,
     pub(super) external_source: Option<PathBuf>,
     pub(super) serde_crates: Vec<String>,
+    pub(super) extern_crates: HashSet<String>,
     pub(super) cache: RefCell<SourceCache>,
 }
 
@@ -178,6 +179,7 @@ impl SourceContext {
             edition_2015: self.edition_2015,
             external_source: self.external_source.clone(),
             serde_crates: self.serde_crates.clone(),
+            extern_crates: self.extern_crates.clone(),
             ..Default::default()
         }
     }
@@ -189,6 +191,7 @@ impl SourceContext {
         configuration: &CargoConfig,
         host: bool,
         serde_crates: Vec<String>,
+        extern_crates: HashSet<String>,
     ) -> Self {
         // The platform probe supplies compiler cfg, not arbitrary rustdoc or
         // build-script cfg. Such contexts must remain unknown to this pass.
@@ -257,6 +260,7 @@ impl SourceContext {
             unit: Some((package.id.clone(), host)),
             edition_2015: package.edition.as_str() == "2015",
             serde_crates,
+            extern_crates,
             ..Default::default()
         }
     }
@@ -343,10 +347,21 @@ impl SourceContext {
             .collect()
     }
 
+    pub(super) fn is_plain_non_derive_attribute(&self, attribute: &syn::Attribute) -> bool {
+        is_plain_non_derive_attribute_in_context(attribute, Some(self))
+    }
+
+    pub(super) fn plain_attributes(&self, attributes: &[syn::Attribute]) -> bool {
+        plain_attributes_in_context(attributes, Some(self))
+    }
+
     pub(super) fn complete_items(&self, items: &[syn::Item]) -> bool {
         let scope = ModuleDeriveScope::from_items(items, self);
         plain_items_in_scope(items, &scope)
             && items.iter().all(|item| {
+                if scope.is_impl_only_macro_invocation(item) {
+                    return true;
+                }
                 item_attributes(item).is_some_and(|attrs| self.enabled(attrs) == Some(true))
                     && match item {
                         syn::Item::ForeignMod(block) => block.items.iter().all(|item| {
@@ -407,8 +422,152 @@ fn is_builtin_derive_name(name: &str) -> bool {
     )
 }
 
-pub(super) fn is_plain_non_derive_attribute(attribute: &syn::Attribute) -> bool {
-    [
+fn is_neutral_tool_path(path: &syn::Path) -> bool {
+    path.segments.len() == 2
+        && path
+            .segments
+            .first()
+            .is_some_and(|seg| matches!(seg.ident.to_string().as_str(), "clippy" | "rustfmt"))
+}
+
+fn is_neutral_doc_meta(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::NameValue(_) => true,
+        syn::Meta::Path(_) => false,
+        syn::Meta::List(list) => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|nested| {
+                nested.iter().all(|item| {
+                    let path = item.path();
+                    !(path.is_ident("hidden")
+                        || path.is_ident("inline")
+                        || path.is_ident("no_inline")
+                        || path.is_ident("html_no_source"))
+                })
+            }),
+    }
+}
+
+fn split_top_level_comma(tokens: &str) -> (&str, Option<&str>) {
+    let bytes = tokens.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return (&tokens[..i], Some(&tokens[i + 1..])),
+            _ => {}
+        }
+        i += 1;
+    }
+    (tokens, None)
+}
+
+fn parse_cfg_attr_list(
+    list: &syn::MetaList,
+    context: Option<&SourceContext>,
+) -> Option<(Option<bool>, Vec<syn::Meta>)> {
+    let raw = list.tokens.to_string();
+    let (pred_str, _) = split_top_level_comma(&raw);
+    let pred_val = pred_str
+        .trim()
+        .parse::<CfgExpr>()
+        .ok()
+        .and_then(|expr| context.and_then(|ctx| ctx.matches(&expr)));
+    let nested = list
+        .parse_args_with(|input: syn::parse::ParseStream<'_>| {
+            if input.peek(syn::LitBool) {
+                let _: syn::LitBool = input.parse()?;
+            } else {
+                let _: syn::Meta = input.parse()?;
+            }
+            if input.is_empty() {
+                return Ok(Vec::new());
+            }
+            let _: syn::Token![,] = input.parse()?;
+            let items =
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated(input)?;
+            Ok(items.into_iter().collect::<Vec<_>>())
+        })
+        .ok()?;
+    Some((pred_val, nested))
+}
+
+fn is_binding_neutral_meta(meta: &syn::Meta, context: Option<&SourceContext>) -> bool {
+    let path = meta.path();
+    if is_neutral_tool_path(path) {
+        return true;
+    }
+    if [
+        "allow",
+        "warn",
+        "deny",
+        "forbid",
+        "expect",
+        "deprecated",
+        "macro_use",
+        "no_std",
+        "no_main",
+        "no_core",
+        "recursion_limit",
+        "type_length_limit",
+        "feature",
+        "debugger_visualizer",
+        "inline",
+        "cold",
+        "must_use",
+        "repr",
+        "non_exhaustive",
+        "crate_name",
+        "crate_type",
+        "windows_subsystem",
+    ]
+    .iter()
+    .any(|name| path.is_ident(name))
+    {
+        return true;
+    }
+    if path.is_ident("doc") {
+        return is_neutral_doc_meta(meta);
+    }
+    if path.is_ident("cfg_attr")
+        && let syn::Meta::List(list) = meta
+        && let Some((pred, nested)) = parse_cfg_attr_list(list, context)
+    {
+        return pred == Some(false)
+            || nested
+                .iter()
+                .all(|item| is_binding_neutral_meta(item, context));
+    }
+    false
+}
+
+fn is_plain_non_derive_attribute_in_context(
+    attribute: &syn::Attribute,
+    context: Option<&SourceContext>,
+) -> bool {
+    if is_neutral_tool_path(attribute.path()) {
+        return true;
+    }
+    if [
         "doc",
         "cfg",
         "allow",
@@ -418,10 +577,17 @@ pub(super) fn is_plain_non_derive_attribute(attribute: &syn::Attribute) -> bool 
         "deprecated",
         "path",
         "macro_export",
+        "macro_use",
         "no_std",
         "no_main",
+        "no_core",
         "recursion_limit",
         "type_length_limit",
+        "feature",
+        "debugger_visualizer",
+        "crate_name",
+        "crate_type",
+        "windows_subsystem",
         "expect",
         "inline",
         "cold",
@@ -434,40 +600,195 @@ pub(super) fn is_plain_non_derive_attribute(attribute: &syn::Attribute) -> bool 
     ]
     .iter()
     .any(|name| attribute.path().is_ident(name))
+    {
+        return true;
+    }
+    if attribute.path().is_ident("cfg_attr")
+        && let syn::Meta::List(list) = &attribute.meta
+        && let Some((pred, nested)) = parse_cfg_attr_list(list, context)
+    {
+        return pred == Some(false)
+            || nested
+                .iter()
+                .all(|item| is_binding_neutral_meta(item, context));
+    }
+    false
 }
 
-pub(super) fn plain_attributes(attributes: &[syn::Attribute]) -> bool {
+fn plain_attributes_in_context(
+    attributes: &[syn::Attribute],
+    context: Option<&SourceContext>,
+) -> bool {
     attributes.iter().all(|attribute| {
-        is_plain_non_derive_attribute(attribute) || attribute.path().is_ident("derive")
+        is_plain_non_derive_attribute_in_context(attribute, context)
+            || attribute.path().is_ident("derive")
     })
 }
 
+pub(super) fn plain_attributes(attributes: &[syn::Attribute]) -> bool {
+    plain_attributes_in_context(attributes, None)
+}
+
 pub(super) struct ModuleDeriveScope<'a> {
+    context: &'a SourceContext,
     serde_crates: &'a [String],
     has_glob_or_macro: bool,
     shadowed: HashSet<String>,
     std_derives: HashMap<String, (String, bool)>,
     serde_derives: HashMap<String, (String, bool)>,
+    impl_only_macro_indices: HashSet<usize>,
+    items_ptr: *const syn::Item,
+    items_len: usize,
+}
+
+fn macro_rules_is_impl_only(mac: &syn::ItemMacro, context: &SourceContext) -> bool {
+    if !mac.mac.path.is_ident("macro_rules")
+        || !context.plain_attributes(&mac.attrs)
+        || context.enabled(&mac.attrs) != Some(true)
+    {
+        return false;
+    }
+    let parse_rules = |input: syn::parse::ParseStream<'_>| -> syn::Result<bool> {
+        let mut saw_rule = false;
+        while !input.is_empty() {
+            saw_rule = true;
+            let pat_content;
+            if input.peek(syn::token::Paren) {
+                syn::parenthesized!(pat_content in input);
+            } else if input.peek(syn::token::Bracket) {
+                syn::bracketed!(pat_content in input);
+            } else if input.peek(syn::token::Brace) {
+                syn::braced!(pat_content in input);
+            } else {
+                return Ok(false);
+            }
+            if !pat_content.is_empty() {
+                return Ok(false);
+            }
+            let _: syn::Token![=>] = input.parse()?;
+            let body_content;
+            if input.peek(syn::token::Brace) {
+                syn::braced!(body_content in input);
+            } else if input.peek(syn::token::Paren) {
+                syn::parenthesized!(body_content in input);
+            } else if input.peek(syn::token::Bracket) {
+                syn::bracketed!(body_content in input);
+            } else {
+                return Ok(false);
+            }
+            let mut saw_impl = false;
+            while !body_content.is_empty() {
+                let item: syn::Item = body_content.parse()?;
+                let syn::Item::Impl(imp) = item else {
+                    return Ok(false);
+                };
+                if !context.plain_attributes(&imp.attrs)
+                    || context.enabled(&imp.attrs) != Some(true)
+                    || imp
+                        .items
+                        .iter()
+                        .any(|member| matches!(member, syn::ImplItem::Macro(_)))
+                {
+                    return Ok(false);
+                }
+                saw_impl = true;
+            }
+            if !saw_impl {
+                return Ok(false);
+            }
+            if input.peek(syn::Token![;]) {
+                let _: syn::Token![;] = input.parse()?;
+            } else if !input.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(saw_rule)
+    };
+    syn::parse::Parser::parse2(parse_rules, mac.mac.tokens.clone()).unwrap_or(false)
+}
+
+fn inline_mod_cannot_export_macros(
+    items: &[syn::Item],
+    prefix: &[String],
+    leading: bool,
+    context: &SourceContext,
+) -> bool {
+    if leading || prefix.len() != 1 {
+        return false;
+    }
+    let name = &prefix[0];
+    let mut mods = items.iter().filter_map(|item| match item {
+        syn::Item::Mod(m) if identifier_key(&m.ident.to_string()) == *name => Some(m),
+        _ => None,
+    });
+    let Some(module) = mods.next() else {
+        return false;
+    };
+    if mods.next().is_some()
+        || !context.plain_attributes(&module.attrs)
+        || context.enabled(&module.attrs) != Some(true)
+    {
+        return false;
+    }
+    let Some((_, mod_items)) = &module.content else {
+        return false;
+    };
+    mod_items.iter().all(|item| match item {
+        syn::Item::Use(_) | syn::Item::Macro(_) | syn::Item::ExternCrate(_) => false,
+        syn::Item::Fn(func) => {
+            procedural_macro(func).is_none()
+                && context.plain_attributes(&func.attrs)
+                && context.enabled(&func.attrs) == Some(true)
+        }
+        _ => item_attributes(item).is_some_and(|attrs| {
+            context.plain_attributes(attrs) && context.enabled(attrs) == Some(true)
+        }),
+    })
 }
 
 impl<'a> ModuleDeriveScope<'a> {
     pub(super) fn from_items(items: &'a [syn::Item], context: &'a SourceContext) -> Self {
         let mut scope = Self {
+            context,
             serde_crates: &context.serde_crates,
             has_glob_or_macro: false,
             shadowed: HashSet::new(),
             std_derives: HashMap::new(),
             serde_derives: HashMap::new(),
+            impl_only_macro_indices: HashSet::new(),
+            items_ptr: items.as_ptr(),
+            items_len: items.len(),
         };
-        for item in items {
+        let mut local_impl_only_macros = HashSet::new();
+        for (idx, item) in items.iter().enumerate() {
             match item {
                 syn::Item::Use(import) => {
                     let mut prefix = Vec::new();
-                    scope.collect_use(&import.tree, &mut prefix, import.leading_colon.is_some());
+                    scope.collect_use(
+                        items,
+                        &import.tree,
+                        &mut prefix,
+                        import.leading_colon.is_some(),
+                    );
                 }
                 syn::Item::Macro(mac) => {
                     if let Some(ident) = &mac.ident {
-                        scope.shadow_name(identifier_key(&ident.to_string()).into_owned());
+                        let name = identifier_key(&ident.to_string()).into_owned();
+                        if macro_rules_is_impl_only(mac, context) {
+                            local_impl_only_macros.insert(name.clone());
+                        } else {
+                            local_impl_only_macros.remove(&name);
+                        }
+                        scope.shadow_name(name);
+                    } else if mac.mac.tokens.is_empty()
+                        && mac.mac.path.get_ident().is_some_and(|ident| {
+                            local_impl_only_macros
+                                .contains(identifier_key(&ident.to_string()).as_ref())
+                        })
+                        && context.plain_attributes(&mac.attrs)
+                        && context.enabled(&mac.attrs) == Some(true)
+                    {
+                        scope.impl_only_macro_indices.insert(idx);
                     } else {
                         scope.has_glob_or_macro = true;
                     }
@@ -482,17 +803,41 @@ impl<'a> ModuleDeriveScope<'a> {
         scope
     }
 
+    pub(super) fn is_impl_only_macro_invocation(&self, item: &syn::Item) -> bool {
+        if self.impl_only_macro_indices.is_empty() {
+            return false;
+        }
+        let base = self.items_ptr as usize;
+        let addr = (item as *const syn::Item) as usize;
+        let stride = std::mem::size_of::<syn::Item>();
+        if addr < base || stride == 0 {
+            return false;
+        }
+        let offset = addr - base;
+        if !offset.is_multiple_of(stride) {
+            return false;
+        }
+        let idx = offset / stride;
+        idx < self.items_len && self.impl_only_macro_indices.contains(&idx)
+    }
+
     fn shadow_name(&mut self, name: String) {
         self.std_derives.remove(&name);
         self.serde_derives.remove(&name);
         self.shadowed.insert(name);
     }
 
-    fn collect_use(&mut self, tree: &syn::UseTree, prefix: &mut Vec<String>, leading: bool) {
+    fn collect_use(
+        &mut self,
+        items: &[syn::Item],
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        leading: bool,
+    ) {
         match tree {
             syn::UseTree::Path(path) => {
                 prefix.push(identifier_key(&path.ident.to_string()).into_owned());
-                self.collect_use(&path.tree, prefix, leading);
+                self.collect_use(items, &path.tree, prefix, leading);
                 prefix.pop();
             }
             syn::UseTree::Name(name) => {
@@ -517,10 +862,14 @@ impl<'a> ModuleDeriveScope<'a> {
                 }
                 self.record_use_binding(prefix, &target, bound, leading);
             }
-            syn::UseTree::Glob(_) => self.has_glob_or_macro = true,
+            syn::UseTree::Glob(_) => {
+                if !inline_mod_cannot_export_macros(items, prefix, leading, self.context) {
+                    self.has_glob_or_macro = true;
+                }
+            }
             syn::UseTree::Group(group) => {
                 for item in &group.items {
-                    self.collect_use(item, prefix, leading);
+                    self.collect_use(items, item, prefix, leading);
                 }
             }
         }
@@ -597,22 +946,67 @@ impl<'a> ModuleDeriveScope<'a> {
     }
 }
 
-fn parse_derive_paths(attribute: &syn::Attribute) -> Option<Vec<syn::Path>> {
-    attribute
-        .parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+fn parse_derive_meta_paths(meta: &syn::Meta) -> Option<Vec<syn::Path>> {
+    let syn::Meta::List(list) = meta else {
+        return None;
+    };
+    list.parse_args_with(syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
         .ok()
         .map(|paths| paths.into_iter().collect())
+}
+
+fn meta_has_serde_derive(meta: &syn::Meta, scope: &ModuleDeriveScope<'_>) -> bool {
+    if meta.path().is_ident("derive") {
+        return parse_derive_meta_paths(meta)
+            .is_some_and(|paths| paths.iter().any(|path| scope.is_serde_derive_path(path)));
+    }
+    if meta.path().is_ident("cfg_attr")
+        && let syn::Meta::List(list) = meta
+        && let Some((Some(true), nested)) = parse_cfg_attr_list(list, Some(scope.context))
+    {
+        return nested.iter().any(|item| meta_has_serde_derive(item, scope));
+    }
+    false
 }
 
 pub(super) fn has_serde_derive(
     attributes: &[syn::Attribute],
     scope: &ModuleDeriveScope<'_>,
 ) -> bool {
-    attributes.iter().any(|attr| {
-        attr.path().is_ident("derive")
-            && parse_derive_paths(attr)
-                .is_some_and(|paths| paths.iter().any(|path| scope.is_serde_derive_path(path)))
-    })
+    attributes
+        .iter()
+        .any(|attr| meta_has_serde_derive(&attr.meta, scope))
+}
+
+fn safe_item_meta(
+    meta: &syn::Meta,
+    scope: &ModuleDeriveScope<'_>,
+    require_safe_derives: bool,
+    has_serde: bool,
+) -> bool {
+    if is_binding_neutral_meta(meta, Some(scope.context)) {
+        return true;
+    }
+    if meta.path().is_ident("serde") {
+        return has_serde;
+    }
+    if meta.path().is_ident("derive") {
+        if !require_safe_derives {
+            return true;
+        }
+        return parse_derive_meta_paths(meta)
+            .is_some_and(|paths| paths.iter().all(|path| scope.is_safe_derive_path(path)));
+    }
+    if meta.path().is_ident("cfg_attr")
+        && let syn::Meta::List(list) = meta
+        && let Some((pred, nested)) = parse_cfg_attr_list(list, Some(scope.context))
+    {
+        return pred == Some(false)
+            || nested
+                .iter()
+                .all(|item| safe_item_meta(item, scope, require_safe_derives, has_serde));
+    }
+    false
 }
 
 pub(super) fn safe_item_attributes(
@@ -622,20 +1016,10 @@ pub(super) fn safe_item_attributes(
 ) -> bool {
     let has_serde = has_serde_derive(attributes, scope);
     attributes.iter().all(|attribute| {
-        if is_plain_non_derive_attribute(attribute) {
+        if scope.context.is_plain_non_derive_attribute(attribute) {
             return true;
         }
-        if attribute.path().is_ident("serde") {
-            return has_serde;
-        }
-        if attribute.path().is_ident("derive") {
-            if !require_safe_derives {
-                return true;
-            }
-            return parse_derive_paths(attribute)
-                .is_some_and(|paths| paths.iter().all(|path| scope.is_safe_derive_path(path)));
-        }
-        false
+        safe_item_meta(&attribute.meta, scope, require_safe_derives, has_serde)
     })
 }
 
@@ -663,6 +1047,9 @@ pub(super) fn item_attributes(item: &syn::Item) -> Option<&[syn::Attribute]> {
 
 pub(super) fn plain_items_in_scope(items: &[syn::Item], scope: &ModuleDeriveScope<'_>) -> bool {
     items.iter().all(|item| {
+        if scope.is_impl_only_macro_invocation(item) {
+            return true;
+        }
         item_attributes(item).is_some_and(|attrs| {
             // Built-in standard derives and crates.io serde derives only emit
             // trait impls; unknown procedural derives can introduce bindings.
@@ -670,7 +1057,8 @@ pub(super) fn plain_items_in_scope(items: &[syn::Item], scope: &ModuleDeriveScop
                 && match item {
                     syn::Item::ForeignMod(block) => block.items.iter().all(|item| {
                         foreign_binding(item).is_some()
-                            && foreign_attributes(item).is_some_and(plain_attributes)
+                            && foreign_attributes(item)
+                                .is_some_and(|attrs| scope.context.plain_attributes(attrs))
                     }),
                     _ => true,
                 }
@@ -781,7 +1169,7 @@ pub(super) fn module_items_with_visited(
     let index = directory.join("index.html");
     let syntax =
         context.module_source(docs, context.external_source.as_deref().unwrap_or(&index))?;
-    if !plain_attributes(&syntax.attrs) {
+    if !context.plain_attributes(&syntax.attrs) {
         return None;
     }
     let mut source_html_dir = if context.external_source.is_none() {
@@ -841,7 +1229,7 @@ pub(super) fn module_items_with_visited(
             );
         };
         if modules.next().is_some()
-            || !plain_attributes(&module.attrs)
+            || !context.plain_attributes(&module.attrs)
             || context.enabled(&module.attrs) != Some(true)
             || (context.external_source.is_some()
                 && (!unconditional_attributes(&module.attrs)
@@ -867,7 +1255,7 @@ pub(super) fn module_items_with_visited(
         } else {
             let index_html = directory.join("index.html");
             if let Some(syntax) = context.module_source(docs, &index_html) {
-                if !plain_attributes(&syntax.attrs) {
+                if !context.plain_attributes(&syntax.attrs) {
                     return None;
                 }
                 source_html_dir = source_link_cached(docs, context, &index_html)
@@ -884,7 +1272,7 @@ pub(super) fn module_items_with_visited(
                     _ => return None,
                 };
                 let syntax = context.module_source_html(&html_src)?;
-                if !plain_attributes(&syntax.attrs) {
+                if !context.plain_attributes(&syntax.attrs) {
                     return None;
                 }
                 source_html_dir = child_source_html_dir(&html_src);
@@ -1023,7 +1411,7 @@ impl<'ast> syn::visit::Visit<'ast> for ExportedMacros<'_> {
         if self.context.enabled(attrs) == Some(false) {
             return;
         }
-        if !plain_attributes(attrs)
+        if !self.context.plain_attributes(attrs)
             || self.context.enabled(attrs) != Some(true)
             || attrs.iter().any(|attr| attr.path().is_ident("derive"))
         {
@@ -1074,7 +1462,7 @@ impl<'ast> syn::visit::Visit<'ast> for ExportedMacros<'_> {
         // Attributes on expressions or associated items can also hide or
         // generate nested macro exports. Keep unmodeled contexts uncertain.
         let attrs = std::slice::from_ref(attr);
-        if !plain_attributes(attrs) || self.context.enabled(attrs) != Some(true) {
+        if !self.context.plain_attributes(attrs) || self.context.enabled(attrs) != Some(true) {
             self.complete = false;
         }
     }

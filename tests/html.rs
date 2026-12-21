@@ -2823,41 +2823,47 @@ fn uncertain_source_bindings_never_substitute_glob_definitions() {
     let dir = project();
     let root = dir.path();
     for nested in [false, true] {
-        for binding in [
-            "#[cfg_attr(all(), doc(hidden))] pub struct Item { pub actual: u64 }",
-            "macro_rules! define { () => { #[doc(hidden)] pub struct Item { pub actual: u64 } }; } define!();",
+        for glob_attr in [
+            "#[doc(no_inline)]",
+            "#[doc(inline)]",
+            "#[cfg_attr(all(), doc(inline))]",
         ] {
-            let source = format!(
-                "pub mod origin {{ pub struct Item {{ pub wrong: u8 }} pub struct Control; }}\n\
-                 #[doc(no_inline)] pub use origin::*;\n\
-                 #[doc(no_inline)] pub use origin::Control;\n{binding}"
-            );
-            let source = if nested {
-                format!("pub mod nested {{ {source} }}")
-            } else {
-                source
-            };
-            fs::write(root.join("api/src/lib.rs"), source).unwrap();
-            let prefix = if nested { "alias::nested" } else { "alias" };
-            fs::write(
-                root.join("app/src/lib.rs"),
-                format!("pub fn item() -> {prefix}::Item {{ {prefix}::Item {{ actual: 1 }} }}"),
-            )
-            .unwrap();
-            success(
-                Command::new("cargo")
-                    .args(["check", "--offline", "--locked", "--package", "app"])
-                    .current_dir(root)
-                    .output()
-                    .unwrap(),
-            );
-            let error = failure(query(root, &format!("use {prefix}::Item;"), &[]));
-            assert!(
-                error.contains("cannot establish binding"),
-                "{binding}: {error}"
-            );
-            let report = success(query(root, &format!("use {prefix}::Control;"), &[]));
-            assert!(report.contains("pub struct Control"), "{report}");
+            for binding in [
+                "#[cfg_attr(all(), doc(hidden))] pub struct Item { pub actual: u64 }",
+                "macro_rules! define { () => { #[doc(hidden)] pub struct Item { pub actual: u64 } }; } define!();",
+            ] {
+                let source = format!(
+                    "pub mod origin {{ pub struct Item {{ pub wrong: u8 }} pub struct Control; }}\n\
+                     {glob_attr} pub use origin::*;\n\
+                     #[doc(no_inline)] pub use origin::Control;\n{binding}"
+                );
+                let source = if nested {
+                    format!("pub mod nested {{ {source} }}")
+                } else {
+                    source
+                };
+                fs::write(root.join("api/src/lib.rs"), source).unwrap();
+                let prefix = if nested { "alias::nested" } else { "alias" };
+                fs::write(
+                    root.join("app/src/lib.rs"),
+                    format!("pub fn item() -> {prefix}::Item {{ {prefix}::Item {{ actual: 1 }} }}"),
+                )
+                .unwrap();
+                success(
+                    Command::new("cargo")
+                        .args(["check", "--offline", "--locked", "--package", "app"])
+                        .current_dir(root)
+                        .output()
+                        .unwrap(),
+                );
+                let error = failure(query(root, &format!("use {prefix}::Item;"), &[]));
+                assert!(
+                    error.contains("cannot establish binding"),
+                    "{glob_attr} / {binding}: {error}"
+                );
+                let report = success(query(root, &format!("use {prefix}::Control;"), &[]));
+                assert!(report.contains("pub struct Control"), "{report}");
+            }
         }
     }
 }
@@ -8493,6 +8499,69 @@ pub mod inner {
     assert_eq!(pages.len(), 2, "{both}");
     assert!(pages.iter().any(|p| p.ends_with("trait.Both.html")));
     assert!(pages.iter().any(|p| p.ends_with("fn.Both.html")));
+
+    // EX-07: Neutral crate cfg_attr retains type-only restriction even with a local value sharing the alias.
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#![allow(non_snake_case, unexpected_cfgs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+#[doc(no_inline)] pub use ::other::Both::{self as JustTrait};
+pub fn JustTrait() -> u8 { 1 }
+#[cfg(not(unknown_flag))]
+#[doc(no_inline)] pub use ::other::Both::{self as CondTrait};
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/src/lib.rs"),
+        "pub fn check<T: api::JustTrait>() -> u8 { api::JustTrait() }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let mixed = success(query(
+        root,
+        "use api::JustTrait;",
+        &["--section", "declaration"],
+    ));
+    let mixed_pages = paths(&mixed, "source: ");
+    assert_eq!(mixed_pages.len(), 2, "{mixed}");
+    assert!(mixed_pages.iter().any(|p| p.ends_with("trait.Both.html")));
+    assert!(
+        mixed_pages
+            .iter()
+            .any(|p| p.ends_with("api/fn.JustTrait.html"))
+    );
+    assert!(!mixed.contains("pub fn Both"), "{mixed}");
+
+    // Unknown cfg on the re-export fails closed instead of widening to value namespace.
+    let cond_err = failure(query(root, "use api::CondTrait;", &[]));
+    assert!(
+        cond_err.contains("has no link") || cond_err.contains("unavailable"),
+        "{cond_err}"
+    );
+
+    // Unavailable source (#![doc(html_no_source)]) also fails closed instead of widening to fn Both.
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+#![allow(non_snake_case)]
+#![doc(html_no_source)]
+#[doc(no_inline)] pub use ::other::Both::{self as JustTrait};
+"#,
+    )
+    .unwrap();
+    let no_src_err = failure(query(root, "use api::JustTrait;", &[]));
+    assert!(
+        no_src_err.contains("has no link") || no_src_err.contains("unavailable"),
+        "{no_src_err}"
+    );
 }
 #[test]
 fn inlined_globs_allow_disjoint_namespaces_while_rejecting_same_namespace_conflicts() {
@@ -9797,4 +9866,188 @@ fn excra_lets_cargo_initialize_fresh_target_dir_without_tagging_preexisting_dirs
         !preexisting_target.join("CACHEDIR.TAG").exists(),
         "must never add CACHEDIR.TAG to a pre-existing untagged directory"
     );
+}
+
+#[test]
+fn extern_crate_alias_resolution_and_fail_closed_when_source_unavailable() {
+    // EX-02: Root `extern crate real as wrong;` must resolve to `real` under
+    // binding-neutral crate cfg_attr, and fail closed (never return `wrong`)
+    // when root source evidence is unavailable.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"real\", \"wrong\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "real",
+        "[package]\nname = \"real\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Item { pub real: bool }\n",
+    );
+    member(
+        root,
+        "wrong",
+        "[package]\nname = \"wrong\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Item { pub wrong: bool }\n",
+    );
+    member(
+        root,
+        "dep",
+        r#"
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+real = { path = "../real" }
+wrong = { path = "../wrong" }
+"#,
+        r#"
+#![allow(unexpected_cfgs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+extern crate real as wrong;
+#[doc(no_inline)] pub use ::wrong::Item;
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn f(x: dep::Item) -> bool { x.real }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let with_attr = success(query(root, "dep::Item", &["--section", "declaration"]));
+    assert!(
+        with_attr.contains("re-exported from: real")
+            && with_attr.contains("pub real: bool")
+            && !with_attr.contains("pub wrong: bool"),
+        "{with_attr}"
+    );
+
+    // Without the crate attribute, still resolves to `real`.
+    fs::write(
+        root.join("dep/src/lib.rs"),
+        "extern crate real as wrong;\n#[doc(no_inline)] pub use ::wrong::Item;\n",
+    )
+    .unwrap();
+    let plain = success(query(root, "dep::Item", &["--section", "declaration"]));
+    assert!(
+        plain.contains("re-exported from: real") && plain.contains("pub real: bool"),
+        "{plain}"
+    );
+
+    // With `#![doc(html_no_source)]`, root source is unavailable -> fail closed, never return `wrong`.
+    fs::write(
+        root.join("dep/src/lib.rs"),
+        "#![doc(html_no_source)]\nextern crate real as wrong;\n#[doc(no_inline)] pub use ::wrong::Item;\n",
+    )
+    .unwrap();
+    let err = failure(query(root, "dep::Item", &["--section", "declaration"]));
+    assert!(
+        !err.contains("pub wrong: bool")
+            && (err.contains("has no link") || err.contains("unavailable")),
+        "{err}"
+    );
+}
+
+#[test]
+fn plain_crate_reexport_and_renamed_facade_resolution_with_crate_attrs() {
+    // EX-11 & EX-12: Bare `pub use origin;`, `::origin`, second alias, `super::origin`,
+    // renamed export with `#![cfg_attr(docsrs, feature(doc_cfg))]`, real alias cycle,
+    // and locked real-world facades (`url`, `cargo_metadata`).
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"origin\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "origin",
+        "[package]\nname = \"origin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Item { pub ok: u8 }\n",
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\norigin = { path = \"../origin\" }\n",
+        r#"
+#![allow(unexpected_cfgs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
+pub use origin;
+pub use ::origin as leading;
+pub use origin as alias;
+pub mod sub {
+    pub use super::origin;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(a: dep::origin::Item, b: dep::leading::Item, c: dep::alias::Item, d: dep::sub::origin::Item) -> u8 { a.ok + b.ok + c.ok + d.ok }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    for path in [
+        "dep::origin::Item",
+        "dep::leading::Item",
+        "dep::alias::Item",
+        "dep::sub::origin::Item",
+    ] {
+        let report = success(query(root, path, &["--section", "declaration"]));
+        assert!(
+            report.contains("re-exported from: origin") && report.contains("pub ok: u8"),
+            "{path}: {report}"
+        );
+    }
+
+    // Locked real-world dependencies from this repository (EX-11 + EX-12).
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (import, provider, expected) in [
+        (
+            "url::form_urlencoded::Parse",
+            "re-exported from: form_urlencoded",
+            "pub struct Parse",
+        ),
+        (
+            "cargo_metadata::semver::Version",
+            "re-exported from: semver",
+            "pub struct Version",
+        ),
+        (
+            "cargo_metadata::camino::Utf8Path",
+            "re-exported from: camino",
+            "pub struct Utf8Path",
+        ),
+    ] {
+        let report = success(
+            Command::new(env!("CARGO_BIN_EXE_excra"))
+                .args([import, "--section", "declaration"])
+                .current_dir(repo_root)
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            report.contains(provider) && report.contains(expected),
+            "{import}: {report}"
+        );
+    }
 }

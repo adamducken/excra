@@ -758,6 +758,11 @@ pub(crate) fn generate(
             }
         }
     }
+    let extern_crates = external_crates
+        .iter()
+        .filter(|external| external.parent == parent_unit)
+        .map(|external| external.name.clone())
+        .collect();
     Ok(Documentation {
         directory: docs,
         fresh,
@@ -772,6 +777,7 @@ pub(crate) fn generate(
             configuration,
             host_context,
             serde_crates,
+            extern_crates,
         ),
         external_crates,
         invocation: Some(invocation),

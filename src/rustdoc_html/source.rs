@@ -1,8 +1,8 @@
 use super::syntax::{
-    ModuleDeriveScope, SourceContext, SourceQuery, declaration, declaration_binding, documented,
-    exported_macros, foreign_attributes, foreign_binding, has_serde_derive,
-    is_plain_non_derive_attribute, item_attributes, module_items, module_items_with_visited,
-    plain_attributes, plain_items_in_scope, safe_item_attributes, visibility_accessible,
+    ModuleDeriveScope, SourceContext, SourceQuery, contains_glob, declaration, declaration_binding,
+    documented, exported_macros, foreign_attributes, foreign_binding, has_serde_derive,
+    item_attributes, module_items, module_items_with_visited, plain_items_in_scope,
+    safe_item_attributes, visibility_accessible,
 };
 use super::{ExternalCrate, HtmlItem, kind_namespace, local_link, page_kind};
 use crate::cargo_graph::UnitKey;
@@ -257,7 +257,7 @@ pub(super) fn local_source_namespaces(
                 for item in &item.variants {
                     if identifier_key(&item.ident.to_string()) == variant {
                         if !item.attrs.iter().all(|attr| {
-                            is_plain_non_derive_attribute(attr)
+                            context.is_plain_non_derive_attribute(attr)
                                 || (has_serde && attr.path().is_ident("serde"))
                         }) || context.enabled(&item.attrs) != Some(true)
                         {
@@ -316,6 +316,7 @@ pub(super) struct SourceBindings {
     pub(super) complete: u8,
     pub(super) undocumented: u8,
     pub(super) glob_count: usize,
+    pub(super) has_opaque_glob: bool,
 }
 
 // Source bindings still shadow globs when rustdoc omits their pages. Imports
@@ -335,11 +336,19 @@ pub(super) fn source_bindings(
         let Some(attrs) =
             item_attributes(item).filter(|attrs| safe_item_attributes(attrs, &derive_scope, false))
         else {
+            if let syn::Item::Use(use_item) = item
+                && contains_glob(&use_item.tree)
+                && matches!(use_item.vis, syn::Visibility::Public(_))
+                && context.enabled(&use_item.attrs) != Some(false)
+            {
+                source.has_opaque_glob = true;
+            }
             continue;
         };
         if let syn::Item::ForeignMod(block) = item {
             for item in &block.items {
-                let Some(attrs) = foreign_attributes(item).filter(|attrs| plain_attributes(attrs))
+                let Some(attrs) =
+                    foreign_attributes(item).filter(|attrs| context.plain_attributes(attrs))
                 else {
                     continue;
                 };
@@ -427,11 +436,12 @@ pub(super) fn source_bindings(
             }
         }
     }
-    let mut complete = if context.complete_items(items) {
-        1 | 2 | 4
-    } else {
-        0
-    };
+    let mut complete = 0u8;
+    for ns in [1u8, 2, 4] {
+        if namespaces & ns != 0 && complete_for_name(context, module, items, name, ns) {
+            complete |= ns;
+        }
+    }
     if namespaces & 4 != 0 && module.components().count() == 1 {
         let macros = exported_macros(docs, context, module, items, name);
         if macros.found {
@@ -543,7 +553,7 @@ pub(super) fn declared_reexport(
                             import == ImportKind::Glob,
                             item.leading_colon.is_some(),
                             path,
-                            plain_attributes(&item.attrs)
+                            context.plain_attributes(&item.attrs)
                                 && context.enabled(&item.attrs) == Some(true),
                         )
                     }),
@@ -712,7 +722,7 @@ fn inlined_external_module_inner(
                                 import == ImportKind::Glob,
                                 use_item.leading_colon.is_some(),
                                 path,
-                                plain_attributes(&use_item.attrs)
+                                context.plain_attributes(&use_item.attrs)
                                     && context.enabled(&use_item.attrs) == Some(true),
                             )
                         }),
@@ -725,7 +735,8 @@ fn inlined_external_module_inner(
                         false,
                         true,
                         vec![identifier_key(&ec.ident.to_string()).into_owned()],
-                        plain_attributes(&ec.attrs) && context.enabled(&ec.attrs) == Some(true),
+                        context.plain_attributes(&ec.attrs)
+                            && context.enabled(&ec.attrs) == Some(true),
                     ));
                 }
             }
@@ -799,7 +810,7 @@ fn inlined_external_module_inner(
     }
 }
 
-fn complete_for_name(
+pub(super) fn complete_for_name(
     context: &SourceContext,
     scope: &Path,
     items: &[syn::Item],
@@ -811,6 +822,9 @@ fn complete_for_name(
         return false;
     }
     items.iter().all(|item| {
+        if derive_scope.is_impl_only_macro_invocation(item) {
+            return true;
+        }
         let Some(attrs) = item_attributes(item) else {
             return false;
         };
@@ -978,7 +992,7 @@ fn resolve_source_path_uncached(
         });
         if let Some(external) = crates.next() {
             if crates.next().is_some()
-                || !plain_attributes(&external.attrs)
+                || !context.plain_attributes(&external.attrs)
                 || context.enabled(&external.attrs) != Some(true)
             {
                 return None;
@@ -999,6 +1013,7 @@ fn resolve_source_path_uncached(
         let requested = if path.len() > 1 { 1 } else { namespaces };
         let mut aliases = Vec::new();
         let mut globs = Vec::new();
+        let mut has_self_extern_reexport = false;
         for item in items {
             if let syn::Item::Use(item) = item {
                 let mut targets = Vec::new();
@@ -1010,10 +1025,18 @@ fn resolve_source_path_uncached(
                     if kind == ImportKind::Glob {
                         globs.push((item, target));
                     } else {
-                        if !plain_attributes(&item.attrs)
+                        if !context.plain_attributes(&item.attrs)
                             || context.enabled(&item.attrs) != Some(true)
                         {
                             return None;
+                        }
+                        if item.leading_colon.is_none()
+                            && !context.edition_2015
+                            && target.len() == 1
+                            && target[0] == *name
+                        {
+                            has_self_extern_reexport = true;
+                            continue;
                         }
                         aliases.push((item.leading_colon.is_some(), target, kind.namespaces()));
                     }
@@ -1109,14 +1132,66 @@ fn resolve_source_path_uncached(
                 }
             };
         }
-        if implicit_external
+        if (implicit_external || has_self_extern_reexport)
             && !shadowed
             && !(path.len() == 1
                 && base.len() == 1
                 && exported_macros(docs, context, &scope, items, name).found)
         {
-            return complete_for_name(context, &scope, items, name, requested)
-                .then_some(SourcePath::External(path));
+            let proven_root_self_extern = has_self_extern_reexport
+                && base.len() == 1
+                && path.len() == 1
+                && !context.edition_2015
+                && requested & 1 != 0
+                && context.extern_crates.contains(name);
+            if !proven_root_self_extern
+                && !complete_for_name(context, &scope, items, name, requested)
+            {
+                return None;
+            }
+            if base.len() > 1 && !context.edition_2015 {
+                let (_, root_items) =
+                    module_items_with_visited(docs, context, Path::new(&base[0]), visited)?;
+                let mut root_crates = root_items.items().iter().filter_map(|item| match item {
+                    syn::Item::ExternCrate(ec)
+                        if identifier_key(
+                            &ec.rename
+                                .as_ref()
+                                .map_or(&ec.ident, |(_, ident)| ident)
+                                .to_string(),
+                        ) == *name =>
+                    {
+                        Some(ec)
+                    }
+                    _ => None,
+                });
+                if let Some(external) = root_crates.next() {
+                    if root_crates.next().is_some()
+                        || !context.plain_attributes(&external.attrs)
+                        || context.enabled(&external.attrs) != Some(true)
+                    {
+                        return None;
+                    }
+                    if external.ident == "self" {
+                        path[0] = "crate".into();
+                        return resolve_source_path(
+                            docs,
+                            context,
+                            Path::new(&base[0]),
+                            false,
+                            path,
+                            namespaces,
+                            visited,
+                        );
+                    }
+                    path[0] = identifier_key(&external.ident.to_string()).into_owned();
+                } else if !context.extern_crates.contains(name)
+                    && !context.complete_items(root_items.items())
+                {
+                    return None;
+                }
+            }
+            return Some(SourcePath::External(path));
         }
         base.push(path.remove(0));
         implicit_external = false;
@@ -1945,5 +2020,81 @@ mod tests {
             ),
             Some(1 | 2)
         );
+    }
+
+    #[test]
+    fn self_extern_reexport_resolves_without_breaking_real_alias_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("lib.rs");
+        fs::write(
+            &source,
+            r#"
+            #![cfg_attr(docsrs, feature(doc_cfg))]
+            pub use origin;
+            pub use origin as second;
+            pub use b as a;
+            pub use a as b;
+            pub mod sub {
+                pub use super::origin;
+            }
+            "#,
+        )
+        .unwrap();
+        let context = SourceContext {
+            external_source: Some(source),
+            cfg: Some(vec!["doc".parse().unwrap()]),
+            extern_crates: HashSet::from(["origin".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_source_path(
+                temp.path(),
+                &context,
+                Path::new("dep"),
+                false,
+                vec!["origin".into()],
+                1,
+                &mut HashSet::new(),
+            ),
+            Some(SourcePath::External(vec!["origin".into()]))
+        );
+        assert_eq!(
+            resolve_source_path(
+                temp.path(),
+                &context,
+                Path::new("dep"),
+                false,
+                vec!["second".into()],
+                1,
+                &mut HashSet::new(),
+            ),
+            Some(SourcePath::External(vec!["origin".into()]))
+        );
+        assert_eq!(
+            resolve_source_path(
+                temp.path(),
+                &context,
+                Path::new("dep/sub"),
+                false,
+                vec!["super".into(), "origin".into()],
+                1,
+                &mut HashSet::new(),
+            ),
+            Some(SourcePath::External(vec!["origin".into()]))
+        );
+        // Real alias cycle fails closed and increments cycle counter.
+        assert_eq!(
+            resolve_source_path(
+                temp.path(),
+                &context,
+                Path::new("dep"),
+                false,
+                vec!["a".into()],
+                1,
+                &mut HashSet::new(),
+            ),
+            None
+        );
+        assert!(context.cache.borrow().cycles > 0);
     }
 }
