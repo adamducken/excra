@@ -41,6 +41,8 @@ excra 'use tokio::sync::Mutex;' --section declaration,implementations
 excra 'use bytes::BytesMut;' --exclude deref-methods,blanket-implementations
 excra 'use clap::Arg;' --section declaration,implementations --signatures-only
 excra 'use tokio::sync::Mutex;' --no-blanket
+excra 'itertools::Itertools' --member intersperse --signatures-only
+excra 'jiff::Timestamp' --member from_second --member as_second
 excra 'use dependency::Extra;' --features extra
 excra 'use dependency::Extra;' --all-features
 excra 'use dependency::DefaultApi;' --no-default-features
@@ -129,7 +131,11 @@ re-exports within the requested crate, and named external facade re-exports
 (`pub use ::other_crate as alias;` / `pub extern crate ...;`) are supported.
 Enum variant queries return the containing enum page. Mixed concrete-and-glob
 brace imports resolve their concrete items and report skipped glob arms on
-stderr. Pass `--section SECTIONS` or `--exclude SECTIONS` (comma- or space-separated,
+stderr. Pass `--member MEMBERS` (comma- or space-separated, repeatable) on a single owner
+to retrieve only exact inherent methods or a trait's own required/provided methods
+with their enclosing trait or `impl` header, generics, bounds, deprecation, and
+source links (respects `--signatures-only`, shows each matching inherent `impl`
+separately, and exits nonzero naming searched sections on misses). Pass `--section SECTIONS` or `--exclude SECTIONS` (comma- or space-separated,
 repeatable) to filter stdout along official rustdoc page boundaries while
 keeping full Markdown cached on disk (`--no-blanket` is shorthand for
 `--exclude blanket-implementations`). Pass `--signatures-only` to omit

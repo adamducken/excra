@@ -21,7 +21,19 @@ facade re-exports are supported. Variant queries return the containing enum's
 page. Mixed concrete-and-glob brace imports resolve their concrete items and
 note skipped glob arms on stderr.
 
-## Filter sections to save tokens
+## Filter sections or select exact methods to save tokens
+
+When you know the type or trait and exact method name(s), select just those
+methods with their enclosing trait/impl header, generics, bounds, deprecation,
+and source links (full Markdown still stays cached on disk):
+
+```bash
+excra 'itertools::Itertools' --member intersperse --signatures-only
+excra 'jiff::Timestamp' --member from_second --member as_second
+excra 'pretty_assertions::StrComparison' --include-dev --member new
+```
+
+- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
 
 Filter stdout along official `rustdoc` HTML section boundaries while keeping full
 Markdown cached on disk:

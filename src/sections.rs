@@ -1,3 +1,4 @@
+use crate::imports::identifier_key;
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -238,6 +239,7 @@ pub(crate) fn valid_sections_help() -> &'static str {
 pub(crate) struct SectionFilter {
     pub(crate) include: Option<BTreeSet<Section>>,
     pub(crate) exclude: BTreeSet<Section>,
+    pub(crate) members: Vec<String>,
     pub(crate) signatures_only: bool,
 }
 
@@ -252,8 +254,28 @@ impl SectionFilter {
         self.exclude.extend(sections.iter().copied());
     }
 
+    pub(crate) fn add_members(&mut self, members: &[String]) {
+        for member in members {
+            let key = identifier_key(member);
+            if !self
+                .members
+                .iter()
+                .any(|existing| identifier_key(existing) == key)
+            {
+                self.members.push(member.clone());
+            }
+        }
+    }
+
+    pub(crate) fn has_members(&self) -> bool {
+        !self.members.is_empty()
+    }
+
     pub(crate) fn is_filtered(&self) -> bool {
-        self.include.is_some() || !self.exclude.is_empty() || self.signatures_only
+        self.include.is_some()
+            || !self.exclude.is_empty()
+            || !self.members.is_empty()
+            || self.signatures_only
     }
 
     pub(crate) fn includes(&self, section: Section) -> bool {
@@ -273,6 +295,12 @@ impl SectionFilter {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.members.is_empty() && (self.include.is_some() || !self.exclude.is_empty()) {
+            return Err(
+                "--member cannot be combined with --section, --exclude, or --no-blanket"
+                    .to_string(),
+            );
+        }
         if self.signatures_only
             && self
                 .include
@@ -293,7 +321,7 @@ impl SectionFilter {
     }
 }
 
-fn strip_numeric_id_suffix(id: &str) -> &str {
+pub(crate) fn strip_numeric_id_suffix(id: &str) -> &str {
     match id.rsplit_once('-') {
         Some((prefix, suffix))
             if !prefix.is_empty()
@@ -529,6 +557,33 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .contains("--signatures-only omits docblocks")
+        );
+
+        let mut member_filter = SectionFilter::default();
+        member_filter.add_members(&["r#match".into(), "match".into(), "new".into()]);
+        assert!(member_filter.has_members());
+        assert!(member_filter.is_filtered());
+        assert_eq!(member_filter.members, vec!["r#match", "new"]);
+        assert!(member_filter.validate().is_ok());
+        member_filter.signatures_only = true;
+        assert!(member_filter.validate().is_ok());
+
+        let mut with_section = member_filter.clone();
+        with_section.add_include(&[Section::Implementations]);
+        assert!(
+            with_section
+                .validate()
+                .unwrap_err()
+                .contains("--member cannot be combined")
+        );
+
+        let mut with_exclude = member_filter;
+        with_exclude.add_exclude(&[Section::BlanketImplementations]);
+        assert!(
+            with_exclude
+                .validate()
+                .unwrap_err()
+                .contains("--member cannot be combined")
         );
     }
 }

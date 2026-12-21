@@ -61,7 +61,7 @@ pub(crate) enum Consumer {
 
 #[derive(Debug)]
 pub(crate) enum ParsedCommand {
-    Run(Args),
+    Run(Box<Args>),
     Help,
     Skill,
 }
@@ -145,6 +145,14 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
                 let parsed = parse_section_list(&value, "--exclude")?;
                 section_filter.add_exclude(&parsed);
             }
+            Some("--member") => {
+                let Some(value) = args.next() else {
+                    return Err("--member requires MEMBER".to_string());
+                };
+                let value = unicode_value(value, "--member value")?;
+                let parsed = parse_member_list(&value)?;
+                section_filter.add_members(&parsed);
+            }
             Some("--signatures-only") => section_filter.signatures_only = true,
             Some("--no-blanket") => {
                 section_filter.add_exclude(&[Section::BlanketImplementations]);
@@ -174,7 +182,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
     feature_selection.features.dedup();
     section_filter.validate()?;
     let use_line = use_line.ok_or_else(usage)?;
-    Ok(ParsedCommand::Run(Args {
+    Ok(ParsedCommand::Run(Box::new(Args {
         root,
         use_line,
         package,
@@ -185,7 +193,7 @@ fn parse_command_from(args: impl IntoIterator<Item = OsString>) -> Result<Parsed
         all_markdown,
         section_filter,
         feature_selection,
-    }))
+    })))
 }
 
 fn parse_section_list(value: &str, flag: &str) -> Result<Vec<Section>, String> {
@@ -197,6 +205,30 @@ fn parse_section_list(value: &str, flag: &str) -> Result<Vec<Section>, String> {
         return Err(format!("{flag} requires at least one section"));
     }
     Ok(parsed)
+}
+
+fn parse_member_list(value: &str) -> Result<Vec<String>, String> {
+    let mut parsed = Vec::new();
+    for token in value
+        .split(|ch: char| ch == ',' || ch.is_whitespace())
+        .filter(|token| !token.is_empty())
+    {
+        if !is_valid_member_ident(token) {
+            return Err(format!(
+                "invalid member name '{token}': expected an exact Rust identifier"
+            ));
+        }
+        parsed.push(token.to_string());
+    }
+    if parsed.is_empty() {
+        return Err("--member requires at least one member name".to_string());
+    }
+    Ok(parsed)
+}
+
+fn is_valid_member_ident(token: &str) -> bool {
+    syn::parse_str::<syn::Ident>(token).is_ok()
+        || (!token.starts_with("r#") && syn::parse_str::<syn::Ident>(&format!("r#{token}")).is_ok())
 }
 
 fn unicode_value(value: OsString, label: &str) -> Result<String, String> {
@@ -211,12 +243,13 @@ fn starts_with_dash(value: &OsStr) -> bool {
 
 pub(crate) fn usage() -> String {
     format!(
-        "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--section SECTIONS] [--exclude SECTIONS] [--signatures-only] [--no-blanket]\n\
+        "usage: excra '<use crate_name::module::item;>' [--root PATH] [--package NAME_OR_ID] [--target TRIPLE] [--consumer lib|bin] [--features FEATURES] [--all-features] [--no-default-features] [--include-dev] [--include-build] [--all-markdown] [--member MEMBERS] [--section SECTIONS] [--exclude SECTIONS] [--signatures-only] [--no-blanket]\n\
          \x20 --skill            print agent instructions as Markdown\n\
          \x20 --consumer         select the library or binary of a package containing both a proc-macro and a binary\n\
          \x20 --include-dev      include direct dev-dependencies (excluded by default)\n\
          \x20 --include-build    include direct build-dependencies (excluded by default)\n\
          \x20 --all-markdown     convert every HTML API page of the requested crate to Markdown\n\
+         \x20 --member           select exact inherent or trait method(s) on one owner with enclosing bounds (comma/space-separated, repeatable)\n\
          \x20 --section          include only the listed official rustdoc sections (comma/space-separated, repeatable)\n\
          \x20 --exclude          omit the listed official rustdoc sections from stdout (comma/space-separated, repeatable)\n\
          \x20 --signatures-only  omit docblocks and module item summaries, keeping declarations, signatures, and item links\n\
@@ -235,7 +268,7 @@ mod tests {
 
     fn args(values: &[&str]) -> Result<Args, String> {
         match parse_command_from(values.iter().map(OsString::from))? {
-            ParsedCommand::Run(args) => Ok(args),
+            ParsedCommand::Run(args) => Ok(*args),
             ParsedCommand::Help | ParsedCommand::Skill => Err("expected run command".to_string()),
         }
     }
@@ -355,6 +388,62 @@ mod tests {
             ])
             .unwrap_err()
             .contains("--signatures-only omits docblocks")
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_member_flags() {
+        let parsed = args(&[
+            "jiff::Timestamp",
+            "--member",
+            "from_second",
+            "--member",
+            "as_second,r#match type café",
+            "--member",
+            "match",
+            "--signatures-only",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.section_filter.members,
+            vec!["from_second", "as_second", "r#match", "type", "café"]
+        );
+        assert!(parsed.section_filter.has_members());
+        assert!(parsed.section_filter.signatures_only);
+
+        assert!(
+            args(&["jiff::Timestamp", "--member"])
+                .unwrap_err()
+                .contains("--member requires MEMBER")
+        );
+        assert!(
+            args(&["jiff::Timestamp", "--member", " , "])
+                .unwrap_err()
+                .contains("--member requires at least one member name")
+        );
+        for invalid in ["Foo::bar", "bar()", "123", "a-b", "foo*", "self", "Self"] {
+            assert!(
+                args(&["jiff::Timestamp", "--member", invalid])
+                    .unwrap_err()
+                    .contains("invalid member name"),
+                "{invalid}"
+            );
+        }
+        assert!(
+            args(&[
+                "jiff::Timestamp",
+                "--member",
+                "from_second",
+                "--section",
+                "implementations",
+            ])
+            .unwrap_err()
+            .contains("--member cannot be combined")
+        );
+        assert!(
+            args(&["jiff::Timestamp", "--member", "from_second", "--no-blanket"])
+                .unwrap_err()
+                .contains("--member cannot be combined")
         );
     }
 

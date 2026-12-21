@@ -23,6 +23,7 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LookupError {
     MissingCachedPage(PathBuf),
+    NoMemberPage(String),
     Other(String),
 }
 
@@ -34,7 +35,7 @@ impl fmt::Display for LookupError {
                 "cached rustdoc HTML page {} is unavailable (missing from documentation cache)",
                 path.display()
             ),
-            Self::Other(message) => formatter.write_str(message),
+            Self::NoMemberPage(message) | Self::Other(message) => formatter.write_str(message),
         }
     }
 }
@@ -63,6 +64,8 @@ pub(crate) struct PendingExternal {
 pub(crate) struct LookupOutcome {
     pub(crate) pages: Vec<(PathBuf, u8)>,
     pub(crate) external: Vec<PendingExternal>,
+    pub(crate) verified_member_owner: bool,
+    pub(crate) matched_variant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +178,8 @@ impl<'a> HtmlLookup<'a> {
             return Ok(LookupOutcome {
                 pages,
                 external: Vec::new(),
+                verified_member_owner: false,
+                matched_variant: false,
             });
         }
         let mut external = Vec::new();
@@ -217,6 +222,8 @@ impl<'a> HtmlLookup<'a> {
                         return Ok(LookupOutcome {
                             pages: Vec::new(),
                             external,
+                            verified_member_owner: false,
+                            matched_variant: false,
                         });
                     }
                     item = next;
@@ -225,6 +232,8 @@ impl<'a> HtmlLookup<'a> {
                     return Ok(LookupOutcome {
                         pages: Vec::new(),
                         external,
+                        verified_member_owner: false,
+                        matched_variant: false,
                     });
                 }
                 _ => {
@@ -236,9 +245,17 @@ impl<'a> HtmlLookup<'a> {
         }
         item = self.follow_redirect(&item)?;
         if item.fragment.is_some() || !matches!(item.kind(), Some("index" | "enum")) {
-            return Err(LookupError::Other(format!(
-                "item '{display_path}' has no rustdoc HTML page"
-            )));
+            let message = format!("item '{display_path}' has no rustdoc HTML page");
+            if !self_parent
+                && item.fragment.is_none()
+                && matches!(
+                    item.kind(),
+                    Some("struct" | "trait" | "union" | "type" | "primitive")
+                )
+            {
+                return Err(LookupError::NoMemberPage(message));
+            }
+            return Err(LookupError::Other(message));
         }
         let terminal_ns = if self_parent {
             allowed_namespaces & 1
@@ -249,6 +266,8 @@ impl<'a> HtmlLookup<'a> {
             return Ok(LookupOutcome {
                 pages: Vec::new(),
                 external,
+                verified_member_owner: false,
+                matched_variant: false,
             });
         }
         let terminal = identifier_key(&path[last]);
@@ -265,6 +284,7 @@ impl<'a> HtmlLookup<'a> {
             }
         }
         let mut pages: Vec<(PathBuf, u8)> = Vec::with_capacity(candidates.local.len());
+        let mut matched_variant = false;
         for (candidate, ns) in candidates.local {
             let active_ns = ns & terminal_ns;
             if active_ns == 0 {
@@ -276,13 +296,23 @@ impl<'a> HtmlLookup<'a> {
                     "item '{display_path}' cannot be a self import parent; expected a module, enum, or trait"
                 )));
             }
+            if candidate.kind() == Some("variant") {
+                matched_variant = true;
+            }
             if let Some(existing) = pages.iter_mut().find(|(page, _)| page == &candidate.page) {
                 existing.1 |= active_ns;
             } else {
                 pages.push((candidate.page, active_ns));
             }
         }
-        Ok(LookupOutcome { pages, external })
+        let verified_member_owner =
+            item.kind() == Some("enum") && !self_parent && pages.is_empty() && external.is_empty();
+        Ok(LookupOutcome {
+            pages,
+            external,
+            verified_member_owner,
+            matched_variant,
+        })
     }
 
     fn resolve_local_link(&self, directory: &Path, href: &str) -> Result<HtmlItem, LookupError> {

@@ -1,5 +1,6 @@
-use super::{ResolvedHtml, atomic_write, follow_redirect_with_html};
-use crate::sections::{Section, SectionFilter};
+use super::{ResolvedHtml, atomic_write, follow_redirect_with_html, page_kind};
+use crate::imports::identifier_key;
+use crate::sections::{Section, SectionFilter, strip_numeric_id_suffix};
 use html_to_markdown_rs::visitor::{HtmlVisitor, NodeContext, VisitResult};
 use html_to_markdown_rs::{
     CodeBlockStyle, ConversionOptions, HeadingStyle, WhitespaceMode, convert,
@@ -18,6 +19,8 @@ pub(crate) struct PageMarkdown {
     pub(crate) filtered: bool,
     pub(crate) included_sections: Vec<Section>,
     pub(crate) omitted_sections: Vec<Section>,
+    pub(crate) matched_members: Vec<String>,
+    pub(crate) searched_sections: Vec<Section>,
 }
 
 fn collect_html_files(
@@ -265,6 +268,8 @@ fn ensure_markdown_content(
             filtered: false,
             included_sections: Vec::new(),
             omitted_sections: Vec::new(),
+            matched_members: Vec::new(),
+            searched_sections: Vec::new(),
         });
     }
     let html = match written.html {
@@ -283,11 +288,26 @@ fn ensure_markdown_content(
                     filtered: false,
                     included_sections: Vec::new(),
                     omitted_sections: Vec::new(),
+                    matched_members: Vec::new(),
+                    searched_sections: Vec::new(),
                 });
             }
             ResolvedHtml::Canonical(html) => html,
         },
     };
+    if filter.has_members() {
+        let filtered =
+            markdown_members_from_html(page, &html, &filter.members, filter.signatures_only)?;
+        return Ok(PageMarkdown {
+            markdown: written.markdown,
+            content: filtered.content,
+            filtered: true,
+            included_sections: filtered.included_sections,
+            omitted_sections: Vec::new(),
+            matched_members: filtered.matched_members,
+            searched_sections: filtered.searched_sections,
+        });
+    }
     let filtered = markdown_sections_from_html(page, &html, filter)?;
     Ok(PageMarkdown {
         markdown: written.markdown,
@@ -295,6 +315,8 @@ fn ensure_markdown_content(
         filtered: true,
         included_sections: filtered.included_sections,
         omitted_sections: filtered.omitted_sections,
+        matched_members: Vec::new(),
+        searched_sections: Vec::new(),
     })
 }
 
@@ -303,6 +325,14 @@ struct FilteredMarkdown {
     content: String,
     included_sections: Vec<Section>,
     omitted_sections: Vec<Section>,
+}
+
+#[derive(Debug)]
+struct MemberMarkdown {
+    content: String,
+    included_sections: Vec<Section>,
+    matched_members: Vec<String>,
+    searched_sections: Vec<Section>,
 }
 
 fn markdown_content_from_html(page: &Path, html: &str) -> Result<String, String> {
@@ -343,7 +373,9 @@ fn markdown_sections_from_html(
         .ok_or_else(|| format!("{} has no rustdoc main content", page.display()))?;
     let visitor = Arc::new(Mutex::new(CodeLinks {
         skip_ui: true,
-        section_filter: Some(SectionFilterState::new(filter.clone())),
+        page_filter: Some(PageFilter::Sections(SectionFilterState::new(
+            filter.clone(),
+        ))),
         ..Default::default()
     }));
     let visitor_handle: Arc<Mutex<dyn HtmlVisitor>> =
@@ -361,12 +393,9 @@ fn markdown_sections_from_html(
         .map_err(|error| format!("cannot convert {}: {error}", page.display()))?
         .content
         .ok_or_else(|| format!("no Markdown returned for {}", page.display()))?;
-    let state = visitor
-        .lock()
-        .unwrap()
-        .section_filter
-        .take()
-        .expect("section filter state is present");
+    let Some(PageFilter::Sections(state)) = visitor.lock().unwrap().page_filter.take() else {
+        unreachable!("section filter state is present");
+    };
     if !state.saw_main_content {
         return Err(format!(
             "{} has no rustdoc main-content section",
@@ -384,6 +413,104 @@ fn markdown_sections_from_html(
         included_sections: state.included_sections,
         omitted_sections: state.omitted_sections,
     })
+}
+
+fn markdown_members_from_html(
+    page: &Path,
+    html: &str,
+    members: &[String],
+    signatures_only: bool,
+) -> Result<MemberMarkdown, String> {
+    let main = html
+        .split_once("<main>")
+        .and_then(|(_, main)| main.rsplit_once("</main>").map(|(content, _)| content))
+        .ok_or_else(|| format!("{} has no rustdoc main content", page.display()))?;
+    let plan = scan_member_matches(page, main, members)?;
+    if !plan.saw_main_content {
+        return Err(format!(
+            "{} has no rustdoc main-content section",
+            page.display()
+        ));
+    }
+    let matched_members: Vec<String> = plan
+        .target_keys
+        .iter()
+        .filter(|key| plan.matched_keys.contains(key.as_str()))
+        .cloned()
+        .collect();
+    if matched_members.is_empty() {
+        return Ok(MemberMarkdown {
+            content: String::new(),
+            included_sections: Vec::new(),
+            matched_members,
+            searched_sections: plan.searched_sections,
+        });
+    }
+    let included_sections = plan
+        .searched_sections
+        .iter()
+        .copied()
+        .filter(|section| plan.matched_sections.contains(section))
+        .collect();
+    let searched_sections = plan.searched_sections.clone();
+    let is_trait_page = page_kind(page) == Some("trait");
+    let visitor = Arc::new(Mutex::new(CodeLinks {
+        skip_ui: true,
+        page_filter: Some(PageFilter::Members(MemberRenderState::new(
+            is_trait_page,
+            signatures_only,
+            plan,
+        ))),
+        ..Default::default()
+    }));
+    let visitor_handle: Arc<Mutex<dyn HtmlVisitor>> =
+        Arc::clone(&visitor) as Arc<Mutex<dyn HtmlVisitor>>;
+    let options = ConversionOptions {
+        whitespace_mode: WhitespaceMode::Strict,
+        heading_style: HeadingStyle::Atx,
+        code_block_style: CodeBlockStyle::Backticks,
+        code_language: "rust".into(),
+        extract_metadata: false,
+        visitor: Some(visitor_handle),
+        ..Default::default()
+    };
+    let mut content = convert(main, options)
+        .map_err(|error| format!("cannot convert {}: {error}", page.display()))?
+        .content
+        .ok_or_else(|| format!("no Markdown returned for {}", page.display()))?;
+    let trimmed_end = content.trim_end();
+    if trimmed_end.is_empty() {
+        return Err(format!("empty Markdown returned for {}", page.display()));
+    }
+    content.truncate(trimmed_end.len());
+    content.push('\n');
+    Ok(MemberMarkdown {
+        content,
+        included_sections,
+        matched_members,
+        searched_sections,
+    })
+}
+
+fn scan_member_matches(
+    page: &Path,
+    main: &str,
+    members: &[String],
+) -> Result<MemberMatchPlan, String> {
+    let visitor = Arc::new(Mutex::new(MemberScanState::new(members)));
+    let visitor_handle: Arc<Mutex<dyn HtmlVisitor>> =
+        Arc::clone(&visitor) as Arc<Mutex<dyn HtmlVisitor>>;
+    convert(
+        main,
+        ConversionOptions {
+            extract_metadata: false,
+            visitor: Some(visitor_handle),
+            ..Default::default()
+        },
+    )
+    .map_err(|error| format!("cannot scan {}: {error}", page.display()))?;
+    let state = std::mem::take(&mut *visitor.lock().unwrap());
+    Ok(state.plan)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +729,701 @@ impl SectionFilterState {
     }
 }
 
+#[derive(Debug, Default)]
+struct MemberMatchPlan {
+    target_keys: Vec<String>,
+    saw_main_content: bool,
+    searched_sections: Vec<Section>,
+    matched_sections: HashSet<Section>,
+    matched_impls: HashSet<usize>,
+    matched_items: HashSet<(Section, Option<usize>, usize)>,
+    matched_keys: HashSet<String>,
+}
+
+fn match_method_section(
+    ctx: &NodeContext<'_>,
+    section: Section,
+    target_keys: &[String],
+) -> Option<String> {
+    let class = ctx
+        .attributes()
+        .get("class")
+        .map(String::as_str)
+        .unwrap_or("");
+    if class.split_whitespace().any(|part| part == "trait-impl") {
+        return None;
+    }
+    let id = ctx.attributes().get("id")?.as_str();
+    let raw_name = match section {
+        Section::RequiredMethods => id
+            .strip_prefix("tymethod.")
+            .or_else(|| id.strip_prefix("method."))?,
+        Section::ProvidedMethods | Section::Implementations => id.strip_prefix("method.")?,
+        _ => return None,
+    };
+    let key = identifier_key(strip_numeric_id_suffix(raw_name));
+    target_keys
+        .iter()
+        .find(|target| target.as_str() == key.as_ref())
+        .cloned()
+}
+
+fn searchable_section(ctx: &NodeContext<'_>, has_class: impl Fn(&str) -> bool) -> Option<Section> {
+    if ctx.tag_name != "h2" || !has_class("section-header") {
+        return None;
+    }
+    match ctx
+        .attributes()
+        .get("id")
+        .and_then(|id| Section::from_rustdoc_id(id))
+    {
+        Some(
+            section @ (Section::RequiredMethods
+            | Section::ProvidedMethods
+            | Section::Implementations),
+        ) => Some(section),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum MemberContainer {
+    Methods {
+        depth: usize,
+        section: Section,
+        next_item: usize,
+        last_bare_matched: bool,
+    },
+    Implementations {
+        depth: usize,
+    },
+}
+
+#[derive(Debug)]
+struct MemberImplBlock {
+    depth: usize,
+    index: usize,
+    items_depth: Option<usize>,
+    next_item: usize,
+    last_bare_matched: bool,
+}
+
+#[derive(Debug, Default)]
+struct MemberDomCursor {
+    content_depth: Option<usize>,
+    current_section: Option<Section>,
+    container: Option<MemberContainer>,
+    next_impl_index: usize,
+    impl_block: Option<MemberImplBlock>,
+}
+
+impl MemberDomCursor {
+    fn try_enter_main_content(&mut self, ctx: &NodeContext<'_>) -> bool {
+        if ctx.tag_name == "section"
+            && ctx
+                .attributes()
+                .get("id")
+                .is_some_and(|id| id == "main-content")
+        {
+            self.content_depth = Some(ctx.depth);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reset_top_level(&mut self) {
+        self.container = None;
+        self.impl_block = None;
+    }
+
+    fn try_enter_container(
+        &mut self,
+        ctx: &NodeContext<'_>,
+        has_class: impl Fn(&str) -> bool,
+    ) -> bool {
+        if ctx.tag_name != "div" {
+            return false;
+        }
+        if has_class("methods")
+            && let Some(section @ (Section::RequiredMethods | Section::ProvidedMethods)) =
+                self.current_section
+        {
+            self.container = Some(MemberContainer::Methods {
+                depth: ctx.depth,
+                section,
+                next_item: 0,
+                last_bare_matched: false,
+            });
+            return true;
+        }
+        if self.current_section == Some(Section::Implementations)
+            && ctx
+                .attributes()
+                .get("id")
+                .is_some_and(|id| id == "implementations-list")
+        {
+            self.container = Some(MemberContainer::Implementations { depth: ctx.depth });
+            return true;
+        }
+        false
+    }
+
+    fn is_impl_list_child(&self, depth: usize) -> bool {
+        matches!(
+            self.container,
+            Some(MemberContainer::Implementations { depth: list_depth }) if depth == list_depth + 1
+        )
+    }
+
+    fn enter_impl_block(&mut self, depth: usize, keep: impl FnOnce(usize) -> bool) -> bool {
+        self.impl_block = None;
+        let index = self.next_impl_index;
+        self.next_impl_index += 1;
+        if !keep(index) {
+            return false;
+        }
+        self.impl_block = Some(MemberImplBlock {
+            depth,
+            index,
+            items_depth: None,
+            next_item: 0,
+            last_bare_matched: false,
+        });
+        true
+    }
+
+    fn try_enter_impl_items(
+        &mut self,
+        ctx: &NodeContext<'_>,
+        has_class: impl Fn(&str) -> bool,
+    ) -> bool {
+        if let Some(block) = &mut self.impl_block
+            && block.items_depth.is_none()
+            && ctx.depth == block.depth + 1
+            && ctx.tag_name == "div"
+            && has_class("impl-items")
+        {
+            block.items_depth = Some(ctx.depth);
+            block.last_bare_matched = false;
+            return true;
+        }
+        false
+    }
+
+    fn item_slot(
+        &mut self,
+        depth: usize,
+    ) -> Option<(Section, Option<usize>, &mut usize, &mut bool)> {
+        match &mut self.container {
+            Some(MemberContainer::Methods {
+                depth: container_depth,
+                section,
+                next_item,
+                last_bare_matched,
+            }) if depth == *container_depth + 1 => {
+                Some((*section, None, next_item, last_bare_matched))
+            }
+            Some(MemberContainer::Implementations { .. }) => {
+                let block = self.impl_block.as_mut()?;
+                if block.items_depth.is_some_and(|d| depth == d + 1) {
+                    Some((
+                        Section::Implementations,
+                        Some(block.index),
+                        &mut block.next_item,
+                        &mut block.last_bare_matched,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn exit(&mut self, depth: usize) {
+        if self.content_depth == Some(depth) {
+            self.content_depth = None;
+            self.current_section = None;
+            self.container = None;
+            self.impl_block = None;
+            return;
+        }
+        if let Some(block) = &mut self.impl_block {
+            if block.items_depth == Some(depth) {
+                block.items_depth = None;
+                block.last_bare_matched = false;
+            }
+            if block.depth == depth {
+                self.impl_block = None;
+            }
+        }
+        if self
+            .container
+            .as_ref()
+            .is_some_and(|container| match container {
+                MemberContainer::Methods { depth: d, .. }
+                | MemberContainer::Implementations { depth: d } => *d == depth,
+            })
+        {
+            self.container = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScanMethodToggle {
+    depth: usize,
+    section: Section,
+    impl_index: Option<usize>,
+    item_index: usize,
+}
+
+#[derive(Debug, Default)]
+struct MemberScanState {
+    plan: MemberMatchPlan,
+    cursor: MemberDomCursor,
+    method_toggle: Option<ScanMethodToggle>,
+}
+
+impl MemberScanState {
+    fn new(members: &[String]) -> Self {
+        let mut target_keys = Vec::with_capacity(members.len());
+        for member in members {
+            let key = identifier_key(member).into_owned();
+            if !target_keys.contains(&key) {
+                target_keys.push(key);
+            }
+        }
+        Self {
+            plan: MemberMatchPlan {
+                target_keys,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn record_match(
+        &mut self,
+        section: Section,
+        impl_index: Option<usize>,
+        item_index: usize,
+        key: String,
+    ) {
+        self.plan.matched_sections.insert(section);
+        if let Some(impl_index) = impl_index {
+            self.plan.matched_impls.insert(impl_index);
+        }
+        self.plan
+            .matched_items
+            .insert((section, impl_index, item_index));
+        self.plan.matched_keys.insert(key);
+    }
+}
+
+impl HtmlVisitor for MemberScanState {
+    fn visit_element_start(&mut self, ctx: &NodeContext<'_>) -> VisitResult {
+        if excluded_ui(ctx)
+            || matches!(ctx.tag_name.as_ref(), "head" | "script" | "style" | "aside")
+        {
+            return VisitResult::Skip;
+        }
+        let class = ctx
+            .attributes()
+            .get("class")
+            .map(String::as_str)
+            .unwrap_or("");
+        let has_class = |name: &str| class.split_whitespace().any(|part| part == name);
+
+        let Some(content_depth) = self.cursor.content_depth else {
+            if self.cursor.try_enter_main_content(ctx) {
+                self.plan.saw_main_content = true;
+            }
+            return VisitResult::Continue;
+        };
+
+        if ctx.depth == content_depth + 1 {
+            self.cursor.reset_top_level();
+            self.method_toggle = None;
+            if ctx.tag_name == "h2" && has_class("section-header") {
+                self.cursor.current_section = searchable_section(ctx, has_class);
+                if let Some(section) = self.cursor.current_section
+                    && !self.plan.searched_sections.contains(&section)
+                {
+                    self.plan.searched_sections.push(section);
+                }
+                return VisitResult::Skip;
+            }
+            return if self.cursor.try_enter_container(ctx, has_class) {
+                VisitResult::Continue
+            } else {
+                VisitResult::Skip
+            };
+        }
+
+        if let Some(toggle) = &self.method_toggle {
+            if ctx.depth == toggle.depth + 1 {
+                return if ctx.tag_name == "summary" {
+                    VisitResult::Continue
+                } else {
+                    VisitResult::Skip
+                };
+            }
+            if ctx.depth == toggle.depth + 2 && ctx.tag_name == "section" {
+                let (section, impl_index, item_index) =
+                    (toggle.section, toggle.impl_index, toggle.item_index);
+                if let Some(key) = match_method_section(ctx, section, &self.plan.target_keys) {
+                    self.record_match(section, impl_index, item_index, key);
+                }
+            }
+            return VisitResult::Skip;
+        }
+
+        if self.cursor.is_impl_list_child(ctx.depth) {
+            self.method_toggle = None;
+            return if ctx.tag_name == "details" && self.cursor.enter_impl_block(ctx.depth, |_| true)
+            {
+                VisitResult::Continue
+            } else {
+                VisitResult::Skip
+            };
+        }
+        if self.cursor.try_enter_impl_items(ctx, has_class) {
+            return VisitResult::Continue;
+        }
+        if let Some((section, impl_index, next_item, _)) = self.cursor.item_slot(ctx.depth) {
+            if ctx.tag_name == "details" {
+                let item_index = *next_item;
+                *next_item += 1;
+                self.method_toggle = Some(ScanMethodToggle {
+                    depth: ctx.depth,
+                    section,
+                    impl_index,
+                    item_index,
+                });
+                return VisitResult::Continue;
+            }
+            if ctx.tag_name == "section" {
+                let item_index = *next_item;
+                *next_item += 1;
+                if let Some(key) = match_method_section(ctx, section, &self.plan.target_keys) {
+                    self.record_match(section, impl_index, item_index, key);
+                }
+            }
+        }
+        VisitResult::Skip
+    }
+
+    fn visit_element_end(&mut self, ctx: &NodeContext<'_>, _: &str) -> VisitResult {
+        if self.cursor.content_depth == Some(ctx.depth)
+            || self
+                .method_toggle
+                .as_ref()
+                .is_some_and(|toggle| toggle.depth == ctx.depth)
+        {
+            self.method_toggle = None;
+        }
+        self.cursor.exit(ctx.depth);
+        VisitResult::Continue
+    }
+}
+
+#[derive(Debug)]
+struct MemberRenderState {
+    is_trait_page: bool,
+    signatures_only: bool,
+    plan: MemberMatchPlan,
+    cursor: MemberDomCursor,
+    in_trait_decl_depth: Option<usize>,
+}
+
+impl MemberRenderState {
+    fn new(is_trait_page: bool, signatures_only: bool, plan: MemberMatchPlan) -> Self {
+        Self {
+            is_trait_page,
+            signatures_only,
+            plan,
+            cursor: MemberDomCursor::default(),
+            in_trait_decl_depth: None,
+        }
+    }
+
+    fn visit_element_start(&mut self, ctx: &NodeContext<'_>) -> VisitResult {
+        let class = ctx
+            .attributes()
+            .get("class")
+            .map(String::as_str)
+            .unwrap_or("");
+        let has_class = |name: &str| class.split_whitespace().any(|part| part == name);
+
+        let Some(content_depth) = self.cursor.content_depth else {
+            self.cursor.try_enter_main_content(ctx);
+            return VisitResult::Continue;
+        };
+
+        if ctx.depth == content_depth + 1 {
+            self.in_trait_decl_depth = None;
+            self.cursor.reset_top_level();
+
+            if ctx.tag_name == "div" && has_class("main-heading") {
+                self.cursor.current_section = None;
+                return VisitResult::Continue;
+            }
+            if ctx.tag_name == "pre" && has_class("item-decl") {
+                if self.is_trait_page && self.cursor.current_section.is_none() {
+                    self.in_trait_decl_depth = Some(ctx.depth);
+                    return VisitResult::Continue;
+                }
+                return VisitResult::Skip;
+            }
+            if self.cursor.current_section.is_none()
+                && ((ctx.tag_name == "span" && has_class("item-info"))
+                    || (ctx.tag_name == "div" && has_class("impl-restriction")))
+            {
+                return VisitResult::Continue;
+            }
+            if ctx.tag_name == "h2" && has_class("section-header") {
+                if let Some(section) = searchable_section(ctx, has_class)
+                    && self.plan.matched_sections.contains(&section)
+                {
+                    self.cursor.current_section = Some(section);
+                    return VisitResult::Continue;
+                }
+                self.cursor.current_section = None;
+                return VisitResult::Skip;
+            }
+            return if self.cursor.try_enter_container(ctx, has_class) {
+                VisitResult::Continue
+            } else {
+                VisitResult::Skip
+            };
+        }
+
+        if self.in_trait_decl_depth.is_some() {
+            return if ctx.tag_name == "details" && has_class("type-contents-toggle") {
+                VisitResult::Skip
+            } else {
+                VisitResult::Continue
+            };
+        }
+
+        if self.cursor.is_impl_list_child(ctx.depth) {
+            return if ctx.tag_name == "details"
+                && self
+                    .cursor
+                    .enter_impl_block(ctx.depth, |index| self.plan.matched_impls.contains(&index))
+            {
+                VisitResult::Continue
+            } else {
+                VisitResult::Skip
+            };
+        }
+        if self.cursor.try_enter_impl_items(ctx, has_class) {
+            return VisitResult::Continue;
+        }
+        if let Some((section, impl_index, next_item, last_bare_matched)) =
+            self.cursor.item_slot(ctx.depth)
+        {
+            if ctx.tag_name == "details" {
+                let item_index = *next_item;
+                *next_item += 1;
+                *last_bare_matched = false;
+                return if self
+                    .plan
+                    .matched_items
+                    .contains(&(section, impl_index, item_index))
+                {
+                    VisitResult::Continue
+                } else {
+                    VisitResult::Skip
+                };
+            }
+            if ctx.tag_name == "section" {
+                let item_index = *next_item;
+                *next_item += 1;
+                let matched = self
+                    .plan
+                    .matched_items
+                    .contains(&(section, impl_index, item_index));
+                *last_bare_matched = matched;
+                return if matched {
+                    VisitResult::Continue
+                } else {
+                    VisitResult::Skip
+                };
+            }
+            if ctx.tag_name == "span" && has_class("item-info") {
+                return if *last_bare_matched {
+                    VisitResult::Continue
+                } else {
+                    VisitResult::Skip
+                };
+            }
+            *last_bare_matched = false;
+            return VisitResult::Skip;
+        }
+
+        if self.signatures_only && ctx.tag_name == "div" && has_class("docblock") {
+            return VisitResult::Skip;
+        }
+        VisitResult::Continue
+    }
+
+    fn visit_code_block(&mut self, code: &str) -> Option<VisitResult> {
+        if self.in_trait_decl_depth.is_some() {
+            return Some(VisitResult::Custom(format_trait_header(code)));
+        }
+        None
+    }
+
+    fn visit_element_end(&mut self, ctx: &NodeContext<'_>) {
+        if self.cursor.content_depth == Some(ctx.depth)
+            || self.in_trait_decl_depth == Some(ctx.depth)
+        {
+            self.in_trait_decl_depth = None;
+        }
+        self.cursor.exit(ctx.depth);
+    }
+}
+
+fn format_trait_header(code: &str) -> String {
+    let stripped = strip_trait_body(code).trim();
+    let header = stripped.replace("\n\nwhere", "\nwhere");
+    let fence_len = header
+        .split(|ch| ch != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        .max(2)
+        + 1;
+    let fence = "`".repeat(fence_len);
+    format!("\n\n{fence}rust\n{header}\n{fence}\n\n")
+}
+
+fn strip_trait_body(code: &str) -> &str {
+    let trimmed = code.trim_end();
+    if !trimmed.ends_with('}') {
+        return trimmed;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut last_top_open = None;
+    let mut last_top_close = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut comment_depth = 1usize;
+                while i < bytes.len() && comment_depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'r' => {
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    let hashes = j - (i + 1);
+                    i = j + 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && bytes
+                                .get(i + 1..i + 1 + hashes)
+                                .is_some_and(|slice| slice.iter().all(|&b| b == b'#'))
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'\'' => {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if let Some(ch) = trimmed[i + 1..].chars().next()
+                    && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+                {
+                    i += 1 + ch.len_utf8() + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                if brace_depth == 0 {
+                    last_top_open = Some(i);
+                }
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        last_top_close = Some(i);
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if let (Some(open), Some(close)) = (last_top_open, last_top_close)
+        && close + 1 == trimmed.len()
+    {
+        return trimmed[..open].trim_end();
+    }
+    trimmed
+}
+
+#[derive(Debug)]
+enum PageFilter {
+    Sections(SectionFilterState),
+    Members(MemberRenderState),
+}
+
 // Rustdoc links type names inside signatures. Keep their text inside code.
 #[derive(Debug, Default)]
 struct CodeLinks {
@@ -609,7 +1431,7 @@ struct CodeLinks {
     link_text: Option<String>,
     raw_code: Option<String>,
     skip_ui: bool,
-    section_filter: Option<SectionFilterState>,
+    page_filter: Option<PageFilter>,
 }
 
 fn excluded_ui(ctx: &NodeContext<'_>) -> bool {
@@ -638,6 +1460,11 @@ impl HtmlVisitor for CodeLinks {
         _: Option<&str>,
         code: &str,
     ) -> VisitResult {
+        if let Some(PageFilter::Members(state)) = &mut self.page_filter
+            && let Some(result) = state.visit_code_block(code)
+        {
+            return result;
+        }
         if let Some(raw_code) = &mut self.raw_code {
             // Source recovery needs decoded code before Markdown adds fences
             // or normalizes final line breaks.
@@ -677,8 +1504,12 @@ impl HtmlVisitor for CodeLinks {
         if self.skip_ui && excluded_ui(ctx) {
             return VisitResult::Skip;
         }
-        if let Some(state) = &mut self.section_filter {
-            match state.visit_element_start(ctx) {
+        if let Some(filter) = &mut self.page_filter {
+            let result = match filter {
+                PageFilter::Sections(state) => state.visit_element_start(ctx),
+                PageFilter::Members(state) => state.visit_element_start(ctx),
+            };
+            match result {
                 VisitResult::Continue => {}
                 other => return other,
             }
@@ -717,10 +1548,15 @@ impl HtmlVisitor for CodeLinks {
         if code_node(ctx) {
             self.depth -= 1;
         }
-        if let Some(state) = &mut self.section_filter
-            && let Some(result) = state.visit_element_end(ctx)
-        {
-            return result;
+        if let Some(filter) = &mut self.page_filter {
+            match filter {
+                PageFilter::Sections(state) => {
+                    if let Some(result) = state.visit_element_end(ctx) {
+                        return result;
+                    }
+                }
+                PageFilter::Members(state) => state.visit_element_end(ctx),
+            }
         }
         if self.skip_ui && section_header_span(ctx) {
             let trimmed = output.trim();
@@ -1094,6 +1930,313 @@ pub struct Widget { pub count: usize }</code></pre>
             Path::new("broken.html"),
             "<main><pre>pub struct Broken;</pre></main>",
             &decl_only,
+        )
+        .unwrap_err();
+        assert!(err.contains("has no rustdoc main-content section"), "{err}");
+    }
+
+    #[test]
+    fn strip_trait_body_handles_const_braces_comments_strings_chars_and_lifetimes() {
+        assert_eq!(
+            strip_trait_body("pub trait Itertools: Iterator {\n    fn a(&self);\n}\n"),
+            "pub trait Itertools: Iterator"
+        );
+        assert_eq!(
+            strip_trait_body(
+                "pub unsafe trait Complex<'a, const N: usize = { 1 + 1 }>: 'a + 'static\n\nwhere\n    [u8; { 2 + 2 }]: Sized,\n\n{\n    const S: &str = \"}\";\n    const R: &str = r#\"}\"#;\n    const C: char = '{';\n    const E: char = '\\u{7b}';\n    // }\n    /* { /* } */ */\n    fn run(&'a self);\n}"
+            ),
+            "pub unsafe trait Complex<'a, const N: usize = { 1 + 1 }>: 'a + 'static\n\nwhere\n    [u8; { 2 + 2 }]: Sized,"
+        );
+        assert_eq!(
+            strip_trait_body("pub trait Alias = Send + Sync;"),
+            "pub trait Alias = Send + Sync;"
+        );
+        let formatted = format_trait_header(
+            "pub trait WithWhere<T>\n\nwhere\n    T: Clone,\n\n{\n    fn f(&self);\n}",
+        );
+        assert_eq!(
+            formatted,
+            "\n\n```rust\npub trait WithWhere<T>\nwhere\n    T: Clone,\n```\n\n"
+        );
+    }
+
+    #[test]
+    fn html_member_filtering_selects_exact_trait_and_inherent_methods_with_conditions() {
+        let trait_html = r##"<html><body><main><div class="width-limiter"><section id="main-content" class="content">
+            <div class="main-heading"><div class="rustdoc-breadcrumbs"><a href="index.html">demo</a></div><h1>Trait <span class="trait">FromDer</span></h1><span class="sub-heading"><a class="src" href="../src/demo/lib.rs.html#1-30">Source</a></span></div>
+            <pre class="rust item-decl"><code>pub trait FromDer&lt;'a, E = Error&gt;: <a class="trait" href="trait.Sized.html">Sized</a><div class="where">where
+    E: Clone,</div>{
+<details class="toggle type-contents-toggle"><summary class="hideme"><span>Show 50 methods</span></summary>    fn other(&amp;self);
+    fn from_der(bytes: &amp;'a [u8]) -&gt; Result&lt;Self, E&gt;;
+</details>}</code></pre>
+            <span class="item-info"><div class="stab portability">Available on feature <code>der</code>.</div></span>
+            <div class="impl-restriction">Cannot be implemented outside crate.</div>
+            <details class="toggle top-doc" open><div class="docblock"><p>Trait prose.</p><section id="tymethod.forged" class="method"><h4 class="code-header">fn forged()</h4></section></div></details>
+            <h2 id="required-methods" class="section-header">Required Methods<a href="#required-methods" class="anchor">§</a></h2>
+            <div class="methods">
+                <details class="toggle method-toggle" open><summary><section id="tymethod.skip_me" class="method"><h4 class="code-header">fn skip_me(&amp;self)</h4></section></summary><div class="docblock"><p>Skipped required doc.</p></div></details>
+                <details class="toggle method-toggle" open><summary><section id="tymethod.from_der" class="method"><a class="src rightside" href="../src/demo/lib.rs.html#10">Source</a><h4 class="code-header">fn <a href="#tymethod.from_der" class="fn">from_der</a>(bytes: &amp;'a [u8]) -&gt; Result&lt;Self, E&gt;</h4></section><span class="item-info"><div class="stab deprecated">Deprecated: use parse</div></span></summary><div class="docblock"><p>Parses DER bytes.</p><section id="method.forged_in_doc" class="method"><h4 class="code-header">fn forged_in_doc()</h4></section></div></details>
+                <section id="tymethod.match" class="method deprecated"><a class="src rightside" href="../src/demo/lib.rs.html#12">Source</a><h4 class="code-header">fn <a href="#tymethod.match" class="fn">match</a>(&amp;self)</h4></section><span class="item-info"><div class="stab deprecated">Deprecated bare</div></span>
+                <section id="tymethod.unmatched_bare" class="method"><h4 class="code-header">fn unmatched_bare(&amp;self)</h4></section><span class="item-info"><div class="stab deprecated">Unmatched bare badge</div></span>
+            </div>
+            <h2 id="provided-methods" class="section-header">Provided Methods<a href="#provided-methods" class="anchor">§</a></h2>
+            <div class="methods">
+                <details class="toggle method-toggle" open><summary><section id="method.café" class="method"><a class="src rightside" href="../src/demo/lib.rs.html#20">Source</a><h4 class="code-header">fn <a href="#method.café" class="fn">café</a>(&amp;self)<div class="where">where
+    Self: Send,</div></h4></section></summary><span class="item-info"><div class="stab portability">Portability after summary</div></span><div class="docblock"><p>Unicode provided doc.</p></div></details>
+            </div>
+            <h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2>
+            <div id="implementations-list">
+                <details class="toggle implementors-toggle" open><summary><section id="impl-dyn+FromDer" class="impl"><h3 class="code-header">impl dyn FromDer&lt;'_&gt;</h3></section></summary><div class="impl-items"><section id="method.on_dyn" class="method"><h4 class="code-header">pub fn on_dyn(&amp;self)</h4></section></div></details>
+            </div>
+            <h2 id="foreign-impls" class="section-header">Implementations on Foreign Types<a href="#foreign-impls" class="anchor">§</a></h2>
+            <div id="foreign-impls-list"><details class="toggle implementors-toggle" open><summary><section id="impl-FromDer-for-BTreeSet" class="impl"><h3 class="code-header">impl FromDer for BTreeSet</h3></section></summary><div class="impl-items"><section id="method.from_der" class="method"><h4 class="code-header">fn from_der(foreign: bool)</h4></section></div></details></div>
+        </section></div></main></body></html>"##;
+
+        let res = markdown_members_from_html(
+            Path::new("trait.FromDer.html"),
+            trait_html,
+            &["from_der".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(res.matched_members, vec!["from_der"]);
+        assert_eq!(res.included_sections, vec![Section::RequiredMethods]);
+        assert_eq!(
+            res.searched_sections,
+            vec![
+                Section::RequiredMethods,
+                Section::ProvidedMethods,
+                Section::Implementations
+            ]
+        );
+        assert!(
+            res.content
+                .contains("pub trait FromDer<'a, E = Error>: Sized\nwhere\n    E: Clone,"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("Available on feature"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("Cannot be implemented outside crate."),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("## Required Methods"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content
+                .contains("fn from_der(bytes: &'a [u8]) -> Result<Self, E>"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("Deprecated: use parse"),
+            "{}",
+            res.content
+        );
+        assert!(res.content.contains("Parses DER bytes."), "{}", res.content);
+        assert!(!res.content.contains("Trait prose."), "{}", res.content);
+        assert!(!res.content.contains("fn other(&self)"), "{}", res.content);
+        assert!(!res.content.contains("skip_me"), "{}", res.content);
+        assert!(
+            !res.content.contains("Unmatched bare badge"),
+            "{}",
+            res.content
+        );
+        assert!(
+            !res.content.contains("## Provided Methods"),
+            "{}",
+            res.content
+        );
+        assert!(!res.content.contains("BTreeSet"), "{}", res.content);
+        assert!(!res.content.contains("foreign: bool"), "{}", res.content);
+
+        // Raw identifier + NFD Unicode + impl dyn Trait + signatures-only.
+        let multi = markdown_members_from_html(
+            Path::new("trait.FromDer.html"),
+            trait_html,
+            &["r#match".into(), "cafe\u{0301}".into(), "on_dyn".into()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(multi.matched_members, vec!["match", "café", "on_dyn"]);
+        assert_eq!(
+            multi.included_sections,
+            vec![
+                Section::RequiredMethods,
+                Section::ProvidedMethods,
+                Section::Implementations
+            ]
+        );
+        assert!(
+            multi.content.contains("fn match(&self)"),
+            "{}",
+            multi.content
+        );
+        assert!(
+            multi.content.contains("Deprecated bare"),
+            "{}",
+            multi.content
+        );
+        assert!(
+            multi.content.contains("fn café(&self) where Self: Send,"),
+            "{}",
+            multi.content
+        );
+        assert!(
+            multi.content.contains("Portability after summary"),
+            "{}",
+            multi.content
+        );
+        assert!(
+            !multi.content.contains("Unicode provided doc."),
+            "{}",
+            multi.content
+        );
+        assert!(
+            multi.content.contains("impl dyn FromDer<'_>"),
+            "{}",
+            multi.content
+        );
+        assert!(
+            multi.content.contains("pub fn on_dyn(&self)"),
+            "{}",
+            multi.content
+        );
+
+        // Forged methods inside docblocks are never matched.
+        let forged = markdown_members_from_html(
+            Path::new("trait.FromDer.html"),
+            trait_html,
+            &["forged".into(), "forged_in_doc".into()],
+            false,
+        )
+        .unwrap();
+        assert!(forged.matched_members.is_empty());
+        assert!(forged.included_sections.is_empty());
+
+        // Struct with multiple inherent impls (two defining `new` with deduplicated IDs, one unrelated),
+        // associated consts, deref-methods, trait-implementations, and blanket-implementations.
+        let struct_html = r##"<html><body><main><div class="width-limiter"><section id="main-content" class="content">
+            <div class="main-heading"><h1>Struct <span class="struct">Multi</span></h1><span class="sub-heading"><a class="src" href="../src/demo/lib.rs.html#1">Source</a></span></div>
+            <pre class="rust item-decl"><code>pub struct Multi&lt;T&gt; { pub hidden_in_member_view: T }</code></pre>
+            <span class="item-info"><div class="stab deprecated">Deprecated struct</div></span>
+            <h2 id="implementations" class="section-header">Implementations<a href="#implementations" class="anchor">§</a></h2>
+            <div id="implementations-list">
+                <section id="impl-empty" class="impl"><h3 class="code-header">impl Empty</h3></section>
+                <details class="toggle implementors-toggle" open><summary><section id="impl-Multi-u8" class="impl"><a class="src rightside" href="../src/demo/lib.rs.html#10-20">Source</a><h3 class="code-header">impl&lt;T&gt; Multi&lt;T&gt;<div class="where">where
+    T: AsRef&lt;str&gt; + ?Sized,</div></h3><div class="docblock"><p>Impl doc u8.</p></div></section></summary>
+                    <div class="impl-items">
+                        <details class="toggle" open><summary><section id="associatedconstant.new" class="associatedconstant"><h4 class="code-header">pub const new: usize = 0</h4></section></summary><div class="docblock"><p>Const doc.</p></div></details>
+                        <details class="toggle method-toggle" open><summary><section id="method.new" class="method"><a class="src rightside" href="../src/demo/lib.rs.html#12">Source</a><h4 class="code-header">pub fn new(x: &amp;T) -&gt; Self</h4></section></summary><div class="docblock"><p>First new doc.</p></div></details>
+                        <section id="method.other" class="method"><h4 class="code-header">pub fn other(&amp;self)</h4></section>
+                    </div>
+                </details>
+                <details class="toggle implementors-toggle" open><summary><section id="impl-Multi-skip" class="impl"><h3 class="code-header">impl Multi&lt;bool&gt;</h3></section></summary>
+                    <div class="impl-items"><section id="method.only_bool" class="method"><h4 class="code-header">pub fn only_bool(&amp;self)</h4></section></div>
+                </details>
+                <details class="toggle implementors-toggle" open><summary><section id="impl-Multi-u16" class="impl"><a class="src rightside" href="../src/demo/lib.rs.html#30-40">Source</a><h3 class="code-header">impl Multi&lt;u16&gt;</h3></section></summary>
+                    <div class="impl-items"><section id="method.new-1" class="method"><a class="src rightside" href="../src/demo/lib.rs.html#32">Source</a><h4 class="code-header">pub fn new(x: u16) -&gt; Self</h4></section></div>
+                </details>
+            </div>
+            <details class="toggle big-toggle" open><summary><h2 id="deref-methods-%5Bu8%5D" class="section-header"><span>Methods from Deref&lt;Target = [u8]&gt;</span></h2></summary><div class="impl-items"><section id="method.len" class="method"><h4 class="code-header">pub fn len(&amp;self) -&gt; usize</h4></section></div></details>
+            <h2 id="trait-implementations" class="section-header">Trait Implementations</h2><div id="trait-implementations-list"><section id="method.fmt" class="method trait-impl"><h4 class="code-header">fn fmt(&amp;self)</h4></section></div>
+            <h2 id="blanket-implementations" class="section-header">Blanket Implementations</h2><div id="blanket-implementations-list"><section id="method.into" class="method trait-impl"><h4 class="code-header">fn into(self)</h4></section></div>
+        </section></div></main></body></html>"##;
+
+        let both = markdown_members_from_html(
+            Path::new("struct.Multi.html"),
+            struct_html,
+            &["new".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(both.matched_members, vec!["new"]);
+        assert_eq!(both.included_sections, vec![Section::Implementations]);
+        assert!(
+            both.content.contains("Deprecated struct"),
+            "{}",
+            both.content
+        );
+        assert!(
+            !both.content.contains("hidden_in_member_view"),
+            "{}",
+            both.content
+        );
+        assert!(
+            both.content
+                .contains("impl<T> Multi<T> where T: AsRef<str> + ?Sized,"),
+            "{}",
+            both.content
+        );
+        assert!(both.content.contains("Impl doc u8."), "{}", both.content);
+        assert!(
+            both.content.contains("pub fn new(x: &T) -> Self"),
+            "{}",
+            both.content
+        );
+        assert!(both.content.contains("First new doc."), "{}", both.content);
+        assert!(both.content.contains("impl Multi<u16>"), "{}", both.content);
+        assert!(
+            both.content.contains("pub fn new(x: u16) -> Self"),
+            "{}",
+            both.content
+        );
+        assert!(!both.content.contains("impl Empty"), "{}", both.content);
+        assert!(
+            !both.content.contains("impl Multi<bool>"),
+            "{}",
+            both.content
+        );
+        assert!(!both.content.contains("pub const new"), "{}", both.content);
+        assert!(!both.content.contains("pub fn other"), "{}", both.content);
+
+        let sig_only = markdown_members_from_html(
+            Path::new("struct.Multi.html"),
+            struct_html,
+            &["new".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            !sig_only.content.contains("Impl doc u8."),
+            "{}",
+            sig_only.content
+        );
+        assert!(
+            !sig_only.content.contains("First new doc."),
+            "{}",
+            sig_only.content
+        );
+        assert!(
+            sig_only.content.contains("Deprecated struct"),
+            "{}",
+            sig_only.content
+        );
+
+        // Deref / trait impl / blanket impl methods are not matched.
+        let outside = markdown_members_from_html(
+            Path::new("struct.Multi.html"),
+            struct_html,
+            &["len".into(), "fmt".into(), "into".into()],
+            false,
+        )
+        .unwrap();
+        assert!(outside.matched_members.is_empty());
+        assert_eq!(outside.searched_sections, vec![Section::Implementations]);
+
+        let err = markdown_members_from_html(
+            Path::new("broken.html"),
+            "<main><pre>pub struct Broken;</pre></main>",
+            &["new".into()],
+            false,
         )
         .unwrap_err();
         assert!(err.contains("has no rustdoc main-content section"), "{err}");

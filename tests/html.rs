@@ -6719,6 +6719,372 @@ pub type BufferResult<T> = Result<T, Buffer>;
 }
 
 #[test]
+fn member_lookup_selects_methods_with_conditions_and_reports_misses_and_hints() {
+    let dir = project();
+    let root = dir.path();
+    fs::write(
+        root.join("api/src/lib.rs"),
+        r#"
+use std::fmt;
+use std::ops::Deref;
+
+/// Trait overview prose that should not appear in member output.
+pub trait Service<T>: Send
+where
+    T: Clone,
+{
+    /// Required call doc.
+    fn call(&self, input: T) -> usize;
+
+    /// Raw identifier trait method.
+    fn r#match(&self) -> bool;
+
+    /// Provided ping doc.
+    #[deprecated(since = "0.2.0", note = "use health")]
+    fn ping(&self) -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+}
+
+impl Service<u8> for u8 {
+    fn call(&self, _foreign_u8: u8) -> usize {
+        usize::from(*self)
+    }
+
+    fn r#match(&self) -> bool {
+        false
+    }
+}
+
+/// Dyn-compatible trait with inherent `impl dyn`.
+pub trait DynService {
+    /// Required dyn method.
+    fn dyn_call(&self);
+}
+
+impl dyn DynService {
+    /// Inherent method on dyn trait.
+    pub fn on_dyn(&self) {}
+}
+
+/// Marker trait with no methods.
+pub trait EmptyMarker: Send {}
+
+/// Pair struct prose omitted by `--member`.
+pub struct Pair<'a, TLeft: ?Sized, TRight: ?Sized> {
+    pub left: &'a TLeft,
+    pub right: &'a TRight,
+}
+
+impl<'a, TLeft, TRight> Pair<'a, TLeft, TRight>
+where
+    TLeft: AsRef<str> + ?Sized,
+    TRight: AsRef<str> + ?Sized,
+{
+    /// Creates a new pair from string-like references.
+    pub fn new(left: &'a TLeft, right: &'a TRight) -> Self {
+        Self { left, right }
+    }
+
+    /// Length of the left string.
+    pub fn left_len(&self) -> usize {
+        self.left.as_ref().len()
+    }
+}
+
+impl Pair<'static, str, str> {
+    /// Static str pair constructor.
+    pub fn new(left: &'static str, right: &'static str) -> Self {
+        Self { left, right }
+    }
+
+    #[deprecated(note = "use new")]
+    pub fn legacy(&self) {}
+}
+
+impl Pair<'static, u8, u8> {
+    pub fn only_u8(&self) -> u8 {
+        *self.left
+    }
+}
+
+impl Deref for Pair<'static, str, str> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.left
+    }
+}
+
+impl fmt::Display for Pair<'static, str, str> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.left)
+    }
+}
+
+#[macro_export]
+macro_rules! Dual {
+    () => {};
+}
+
+/// Struct sharing a name with a macro in a disjoint namespace.
+pub struct Dual;
+
+impl Dual {
+    /// Runs dual.
+    pub fn run(&self) {}
+}
+
+/// Enum with inherent method and variants.
+pub enum Choice {
+    One,
+    Two,
+}
+
+impl Choice {
+    /// Constructs default choice.
+    pub fn make() -> Self {
+        Self::One
+    }
+}
+
+/// Free function (not a method owner).
+pub fn free_fn() {}
+"#,
+    )
+    .unwrap();
+
+    // 1. Trait required method keeps trait header + bounds and ignores foreign impl on u8.
+    let trait_call = success(query(root, "alias::Service", &["--member", "call"]));
+    assert!(trait_call.contains("members: call\n"), "{trait_call}");
+    assert!(
+        trait_call.contains("sections: required-methods\n"),
+        "{trait_call}"
+    );
+    assert!(
+        trait_call.contains("pub trait Service<T>: Send\nwhere\n    T: Clone,"),
+        "{trait_call}"
+    );
+    assert!(trait_call.contains("Required call doc."), "{trait_call}");
+    assert!(
+        trait_call.contains("fn call(&self, input: T) -> usize"),
+        "{trait_call}"
+    );
+    assert!(!trait_call.contains("_foreign_u8"), "{trait_call}");
+    assert!(!trait_call.contains("Trait overview prose"), "{trait_call}");
+    assert!(!trait_call.contains("Provided ping doc."), "{trait_call}");
+
+    // 2. Trait provided method with `--signatures-only` keeps deprecation + bounds and preserves full disk Markdown.
+    let trait_ping = success(query(
+        root,
+        "alias::Service",
+        &["--member", "ping", "--signatures-only"],
+    ));
+    assert!(
+        trait_ping.contains("detail: signatures-only\n"),
+        "{trait_ping}"
+    );
+    assert!(
+        trait_ping.contains("sections: provided-methods\n"),
+        "{trait_ping}"
+    );
+    assert!(
+        trait_ping.contains("fn ping(&self) -> bool where Self: Sized,"),
+        "{trait_ping}"
+    );
+    assert!(trait_ping.contains("use health"), "{trait_ping}");
+    assert!(!trait_ping.contains("Provided ping doc."), "{trait_ping}");
+    let service_md = fs::read_to_string(paths(&trait_ping, "markdown: ").remove(0)).unwrap();
+    assert!(
+        service_md.contains("Trait overview prose") && service_md.contains("Required call doc."),
+        "cached Markdown on disk must stay complete"
+    );
+
+    // 3. Raw identifier trait method and `impl dyn Trait` inherent method.
+    let trait_raw = success(query(
+        root,
+        "alias::Service",
+        &["--member", "r#match", "--signatures-only"],
+    ));
+    assert!(trait_raw.contains("members: r#match\n"), "{trait_raw}");
+    assert!(trait_raw.contains("fn match(&self) -> bool"), "{trait_raw}");
+
+    let dyn_impl = success(query(
+        root,
+        "alias::DynService",
+        &["--member", "on_dyn", "--signatures-only"],
+    ));
+    assert!(
+        dyn_impl.contains("sections: implementations\n"),
+        "{dyn_impl}"
+    );
+    assert!(dyn_impl.contains("impl dyn DynService"), "{dyn_impl}");
+    assert!(dyn_impl.contains("pub fn on_dyn(&self)"), "{dyn_impl}");
+    assert!(!dyn_impl.contains("## Required Methods"), "{dyn_impl}");
+
+    // 4. Multiple matching inherent impls are shown separately with all bounds, excluding unrelated impls/methods.
+    let pair_new = success(query(root, "alias::Pair", &["--member", "new"]));
+    assert!(
+        pair_new.contains("TLeft: AsRef<str> + ?Sized")
+            && pair_new.contains("TRight: AsRef<str> + ?Sized"),
+        "{pair_new}"
+    );
+    assert!(
+        pair_new.contains("Creates a new pair from string-like references."),
+        "{pair_new}"
+    );
+    assert!(
+        pair_new.contains("impl Pair<'static, str, str>"),
+        "{pair_new}"
+    );
+    assert!(
+        pair_new.contains("Static str pair constructor."),
+        "{pair_new}"
+    );
+    assert!(
+        !pair_new.contains("impl Pair<'static, u8, u8>"),
+        "{pair_new}"
+    );
+    assert!(!pair_new.contains("left_len"), "{pair_new}");
+    assert!(!pair_new.contains("Pair struct prose"), "{pair_new}");
+
+    // 5. Repeatable `--member` + `--signatures-only`, and undocumented deprecated inherent method.
+    let pair_multi = success(query(
+        root,
+        "alias::Pair",
+        &[
+            "--member",
+            "new",
+            "--member",
+            "left_len",
+            "--signatures-only",
+        ],
+    ));
+    assert!(
+        pair_multi.contains("members: new, left_len\n"),
+        "{pair_multi}"
+    );
+    assert!(
+        pair_multi.contains("pub fn left_len(&self)"),
+        "{pair_multi}"
+    );
+    assert!(
+        !pair_multi.contains("Length of the left string."),
+        "{pair_multi}"
+    );
+
+    let pair_legacy = success(query(
+        root,
+        "alias::Pair",
+        &["--member", "legacy", "--signatures-only"],
+    ));
+    assert!(
+        pair_legacy.contains("pub fn legacy(&self)"),
+        "{pair_legacy}"
+    );
+    assert!(pair_legacy.contains("use new"), "{pair_legacy}");
+
+    // 6. Disjoint namespace (struct + macro) selects the type-namespace owner.
+    let dual = success(query(
+        root,
+        "alias::Dual",
+        &["--member", "run", "--signatures-only"],
+    ));
+    assert!(dual.contains("pub fn run(&self)"), "{dual}");
+
+    // 7. Enum inherent method succeeds, while enum variant is rejected as a `--member` owner.
+    let choice_make = success(query(
+        root,
+        "alias::Choice",
+        &["--member", "make", "--signatures-only"],
+    ));
+    assert!(
+        choice_make.contains("pub fn make() -> Self"),
+        "{choice_make}"
+    );
+    let variant_err = failure(query(root, "alias::Choice::One", &["--member", "make"]));
+    assert!(variant_err.contains("enum variant"), "{variant_err}");
+
+    // 8. Missing members exit nonzero and name the sections searched with a narrow claim.
+    let trait_miss = failure(query(root, "alias::Service", &["--member", "missing"]));
+    assert!(
+        trait_miss.contains("member 'missing' not found on 'alias::Service'")
+            && trait_miss.contains("searched: required-methods, provided-methods")
+            && trait_miss
+                .contains("trait impls, deref targets, and extension traits are not searched"),
+        "{trait_miss}"
+    );
+    for outside in ["fmt", "is_empty"] {
+        let err = failure(query(root, "alias::Pair", &["--member", outside]));
+        assert!(
+            err.contains(&format!("member '{outside}' not found on 'alias::Pair'"))
+                && err.contains("searched: implementations"),
+            "{err}"
+        );
+    }
+    let partial_miss = failure(query(
+        root,
+        "alias::Pair",
+        &["--member", "new", "--member", "missing"],
+    ));
+    assert!(
+        partial_miss.contains("member 'missing' not found on 'alias::Pair'"),
+        "{partial_miss}"
+    );
+    let empty_miss = failure(query(root, "alias::EmptyMarker", &["--member", "foo"]));
+    assert!(
+        empty_miss.contains("no inherent or trait method sections on this page"),
+        "{empty_miss}"
+    );
+
+    // 9. Failed `Owner::member` lookups suggest `--member` only when the owner is verified.
+    let trait_hint = failure(query(root, "alias::Service::call", &[]));
+    assert!(
+        trait_hint.contains("excra 'alias::Service' --member call"),
+        "{trait_hint}"
+    );
+    let struct_hint = failure(query(root, "alias::Pair::new", &[]));
+    assert!(
+        struct_hint.contains("excra 'alias::Pair' --member new"),
+        "{struct_hint}"
+    );
+    let enum_hint = failure(query(root, "alias::Choice::make", &[]));
+    assert!(
+        enum_hint.contains("excra 'alias::Choice' --member make"),
+        "{enum_hint}"
+    );
+    for no_hint in [
+        "alias::NoSuch::new",
+        "alias::free_fn::bar",
+        "alias::Pair::a::b",
+    ] {
+        let err = failure(query(root, no_hint, &[]));
+        assert!(!err.contains("--member"), "{no_hint}: {err}");
+    }
+
+    // 10. Multi-owner and contradictory flag rejections.
+    assert!(
+        failure(query(
+            root,
+            "use alias::{Service, Pair};",
+            &["--member", "new"]
+        ))
+        .contains("--member requires a single owner path")
+    );
+    assert!(
+        failure(query(
+            root,
+            "alias::Pair",
+            &["--member", "new", "--section", "implementations"]
+        ))
+        .contains("--member cannot be combined")
+    );
+}
+
+#[test]
 fn shared_build_doc_fingerprints_track_freshness_independently_across_generations() {
     // A -> B -> A with a shared build dir must not validate obsolete HTML.
     let dir = TempDir::new().unwrap();
