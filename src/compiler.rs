@@ -41,9 +41,6 @@ impl Context {
             "RUSTC_WORKSPACE_WRAPPER",
             "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         );
-        let Some(workspace) = workspace else {
-            return Ok(Self::default());
-        };
         let general = wrapper(
             manifest,
             configuration,
@@ -51,6 +48,12 @@ impl Context {
             "RUSTC_WRAPPER",
             "CARGO_BUILD_RUSTC_WRAPPER",
         );
+        let Some(workspace) = workspace else {
+            return Ok(Self {
+                general,
+                ..Self::default()
+            });
+        };
         let workspace_ids = metadata.workspace_members.iter().collect::<HashSet<_>>();
         let mut members = metadata
             .packages
@@ -109,6 +112,10 @@ impl Context {
 
     pub(crate) fn workspace_enabled(&self) -> bool {
         self.workspace.is_some()
+    }
+
+    pub(crate) fn wrapper_enabled(&self) -> bool {
+        self.workspace.is_some() || self.general.is_some()
     }
 }
 

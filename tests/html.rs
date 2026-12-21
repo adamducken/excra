@@ -571,7 +571,13 @@ fn configured_build_directory_is_shared_for_docs_while_probes_stay_isolated() {
         "[build]\nbuild-dir = 'shared-build'\n",
     )
     .unwrap();
-    let report = success(query(root, "use alias::Record;", &[]));
+    let report = success(
+        query_command(root, "use alias::Record;", &[])
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap(),
+    );
     let page = paths(&report, "source: ").remove(0);
     let doc_target = page.ancestors().nth(3).unwrap().to_path_buf();
     let shared_build = root.join("shared-build");
@@ -5210,7 +5216,13 @@ fn proc_macro_consumers_query_ordinary_dependencies_in_the_host_context() {
         .output()
         .unwrap();
     assert!(checked.status.success(), "{:?}", checked);
-    let report = success(query(root, "use alias::Record;", &[]));
+    let report = success(
+        query_command(root, "use alias::Record;", &[])
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap(),
+    );
     assert!(report.contains("fn target_only("), "{report}");
     assert!(!report.contains("fn host_only("), "{report}");
     let version = Command::new("rustc").arg("-vV").output().unwrap();
@@ -6191,13 +6203,18 @@ fn shared_target_reuses_cargo_check_artifacts_and_mirrors_workspace_dev_profile(
         .current_dir(&root)
         .env("CARGO_HOME", &cargo_home)
         .env("CARGO_NET_OFFLINE", "false")
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .output()
         .unwrap();
     assert!(checked.status.success(), "{checked:?}");
     assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
 
     let mut command = query_command(&root, "use git_api::make;", &["--package", "app"]);
-    command.env("CARGO_HOME", &cargo_home);
+    command
+        .env("CARGO_HOME", &cargo_home)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
     let output = command.output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let report = success(output);
@@ -6228,6 +6245,8 @@ fn shared_target_reuses_cargo_check_artifacts_and_mirrors_workspace_dev_profile(
         .args(["check", "--offline", "--locked", "--package", "app"])
         .current_dir(&root)
         .env("CARGO_HOME", &cargo_home)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .output()
         .unwrap();
     assert!(rechecked.status.success(), "{rechecked:?}");
@@ -6252,7 +6271,10 @@ fn shared_target_excra_warms_subsequent_cargo_check() {
     assert!(lock.status.success(), "{lock:?}");
 
     let mut command = query_command(&root, "use git_api::make;", &["--package", "app"]);
-    command.env("CARGO_HOME", &cargo_home);
+    command
+        .env("CARGO_HOME", &cargo_home)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
     let report = success(command.output().unwrap());
     assert!(report.contains("pub fn make()"), "{report}");
     assert_eq!(fs::read_to_string(&count_file).unwrap(), "built\n");
@@ -6261,6 +6283,8 @@ fn shared_target_excra_warms_subsequent_cargo_check() {
         .args(["check", "--offline", "--locked", "--package", "app"])
         .current_dir(&root)
         .env("CARGO_HOME", &cargo_home)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .output()
         .unwrap();
     assert!(checked.status.success(), "{checked:?}");
@@ -9314,4 +9338,463 @@ enable_ren = ["dep:explicit_ren"]
     assert!(ren_err.contains("`--features enable_ren`"), "{ren_err}");
     let ignored_err = failure(query(root, "ignored_lib::Renamed", &[]));
     assert!(!ignored_err.contains("enable_ren"), "{ignored_err}");
+}
+
+#[test]
+fn build_dependency_profile_applies_build_override_and_package_overrides() {
+    // EX-08: Build dependencies and their transitive closure use effective
+    // [profile.dev.build-override], overridden by specific [profile.dev.package.<spec>].
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["app"]
+exclude = ["dep", "inner", "override_inner"]
+resolver = "2"
+
+[profile.dev]
+debug-assertions = true
+
+[profile.dev.build-override]
+debug-assertions = false
+
+[profile.dev.package.override_inner]
+debug-assertions = true
+"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#[cfg(debug_assertions)] pub struct Normal;\n#[cfg(not(debug_assertions))] pub struct Build;\n",
+    );
+    member(
+        root,
+        "override_inner",
+        "[package]\nname = \"override_inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#[cfg(debug_assertions)] pub struct OverriddenOn;\n#[cfg(not(debug_assertions))] pub struct OverriddenOff;\n",
+    );
+    member(
+        root,
+        "dep",
+        r#"
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+inner = { path = "../inner" }
+override_inner = { path = "../override_inner" }
+"#,
+        "#[doc(inline)] pub use inner::*;\n#[doc(inline)] pub use override_inner::*;\n",
+    );
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[build-dependencies]
+dep = { path = "../dep" }
+"#,
+        "",
+    );
+    fs::write(
+        root.join("app/build.rs"),
+        "fn main() { let _ = (dep::Build, dep::OverriddenOn); }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let structs = success(query(
+        root,
+        "dep",
+        &["--include-build", "--section", "structs"],
+    ));
+    assert!(structs.contains("Build"), "{structs}");
+    assert!(structs.contains("OverriddenOn"), "{structs}");
+    assert!(!structs.contains("Normal"), "{structs}");
+    assert!(!structs.contains("OverriddenOff"), "{structs}");
+    let build_item = success(query(
+        root,
+        "dep::Build",
+        &["--include-build", "--section", "declaration"],
+    ));
+    assert!(build_item.contains("pub struct Build;"), "{build_item}");
+}
+
+#[test]
+#[cfg(unix)]
+fn editing_general_rustc_wrapper_in_place_recompiles_transitive_dependencies() {
+    // EX-09: General RUSTC_WRAPPER (env and .cargo/config.toml) isolates build intermediates.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\", \"inner\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#![allow(unexpected_cfgs)]\n#[cfg(one)] pub struct First;\n#[cfg(two)] pub struct Second;\n",
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        "pub use inner::*;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let wrapper = root.join("general-wrapper.sh");
+    let write_wrapper = |cfg_name: &str| {
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nrustc=\"$1\"\nshift\nif [ \"${{CARGO_PKG_NAME:-}}\" = \"inner\" ]; then\n  exec \"$rustc\" \"$@\" --cfg {cfg_name}\nfi\nexec \"$rustc\" \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    // Env RUSTC_WRAPPER alone.
+    write_wrapper("one");
+    let first = success(
+        query_command(root, "dep", &["--section", "structs"])
+            .env("RUSTC_WRAPPER", &wrapper)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        first.contains("First") && !first.contains("Second"),
+        "{first}"
+    );
+    let first_md = paths(&first, "markdown: ").remove(0);
+
+    write_wrapper("two");
+    let second = success(
+        query_command(root, "dep", &["--section", "structs"])
+            .env("RUSTC_WRAPPER", &wrapper)
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        second.contains("Second") && !second.contains("First"),
+        "{second}"
+    );
+    assert_ne!(paths(&second, "markdown: ")[0], first_md);
+    assert!(fs::read_to_string(&first_md).unwrap().contains("First"));
+
+    // Cargo config `[build] rustc-wrapper`.
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"./general-wrapper.sh\"\n",
+    )
+    .unwrap();
+    write_wrapper("one");
+    let cfg_one = success(
+        query_command(root, "dep", &["--section", "structs"])
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        cfg_one.contains("First") && !cfg_one.contains("Second"),
+        "{cfg_one}"
+    );
+    write_wrapper("two");
+    let cfg_two = success(
+        query_command(root, "dep", &["--section", "structs"])
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        cfg_two.contains("Second") && !cfg_two.contains("First"),
+        "{cfg_two}"
+    );
+}
+
+#[test]
+fn pinned_git_dependencies_track_transitive_env_and_include_changes() {
+    // EX-10: Pinned Git dependencies without build.rs still invalidate .doc-ready
+    // when transitive env!() or include!() inputs change in either direction.
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"dep\", \"inner\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        &repo,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "include!(env!(\"ITEM_PATH\"));\n",
+    );
+    member(
+        &repo,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        "pub use inner::*;\n",
+    );
+    init_git_repo(&repo);
+    let url = url::Url::from_directory_path(&repo).unwrap();
+    let cargo_home = dir.path().join("cargo-home");
+    let root = dir.path().join("consumer");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        &root,
+        "app",
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = {{ git = \"{url}\" }}\n"
+        ),
+        "",
+    );
+    let first_inc = dir.path().join("first.rs");
+    let second_inc = dir.path().join("second.rs");
+    fs::write(&first_inc, "pub struct First;\n").unwrap();
+    fs::write(&second_inc, "pub struct Second;\n").unwrap();
+
+    success(
+        Command::new("cargo")
+            .args(["check", "--package", "app"])
+            .current_dir(&root)
+            .env("CARGO_HOME", &cargo_home)
+            .env("CARGO_NET_OFFLINE", "false")
+            .env("ITEM_PATH", &first_inc)
+            .output()
+            .unwrap(),
+    );
+
+    let run = |item_path: &Path| {
+        query_command(&root, "dep", &["--section", "structs"])
+            .env("CARGO_HOME", &cargo_home)
+            .env("ITEM_PATH", item_path)
+            .output()
+            .unwrap()
+    };
+
+    let one = success(run(&first_inc));
+    assert!(one.contains("First") && !one.contains("Second"), "{one}");
+
+    let two = success(run(&second_inc));
+    assert!(two.contains("Second") && !two.contains("First"), "{two}");
+
+    let back_to_one = success(run(&first_inc));
+    assert!(
+        back_to_one.contains("First") && !back_to_one.contains("Second"),
+        "{back_to_one}"
+    );
+
+    // Editing the included file in place at the same ITEM_PATH also invalidates.
+    fs::write(&first_inc, "pub struct EditedInPlace;\n").unwrap();
+    let edited = success(run(&first_inc));
+    assert!(
+        edited.contains("EditedInPlace") && !edited.contains("First"),
+        "{edited}"
+    );
+}
+
+#[test]
+fn switching_feature_sets_preserves_and_refreshes_previously_reported_markdown() {
+    // EX-14: A -> B (different features) -> A must retain previously reported Markdown
+    // and refresh edited declarations instead of deleting or restoring stale Markdown.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+dep = { path = "../dep", default-features = false }
+[features]
+extra = ["dep/extra"]
+"#,
+        "",
+    );
+    member(
+        root,
+        "dep",
+        r#"
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+[features]
+extra = []
+"#,
+        "pub struct A { pub v: u8 }\npub struct B;\n#[cfg(feature = \"extra\")] pub struct C;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let out_a = success(query(root, "dep::A", &["--section", "declaration"]));
+    let md_a = paths(&out_a, "markdown: ").remove(0);
+    assert!(md_a.is_file());
+    assert!(fs::read_to_string(&md_a).unwrap().contains("pub v: u8"));
+
+    let _out_c = success(query(
+        root,
+        "dep::C",
+        &["--section", "declaration", "--features", "extra"],
+    ));
+    assert!(md_a.is_file());
+
+    let out_b = success(query(root, "dep::B", &["--section", "declaration"]));
+    let md_b = paths(&out_b, "markdown: ").remove(0);
+    assert!(md_b.is_file());
+    assert!(
+        md_a.is_file(),
+        "previously reported struct.A.md must survive feature switch"
+    );
+
+    // Edit A's declaration while on another feature set, then return to default via B:
+    // struct.A.md must be refreshed with the new field, never obsolete content.
+    fs::write(
+        root.join("dep/src/lib.rs"),
+        "pub struct A { pub v: u64 }\npub struct B;\n#[cfg(feature = \"extra\")] pub struct C;\n",
+    )
+    .unwrap();
+    let _out_c2 = success(query(
+        root,
+        "dep::C",
+        &["--section", "declaration", "--features", "extra"],
+    ));
+    let _out_b2 = success(query(root, "dep::B", &["--section", "declaration"]));
+    let refreshed_a = fs::read_to_string(&md_a).unwrap();
+    assert!(
+        refreshed_a.contains("pub v: u64") && !refreshed_a.contains("pub v: u8"),
+        "{refreshed_a}"
+    );
+}
+
+#[test]
+fn excra_lets_cargo_initialize_fresh_target_dir_without_tagging_preexisting_dirs() {
+    // EX-18: Fresh CARGO_TARGET_DIR passes `cargo clean --dry-run`; pre-existing untagged
+    // target directory keeps its contents and remains untagged.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "",
+    );
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct S;\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let fresh_target = root.join("fresh-target");
+    assert!(!fresh_target.exists());
+    let first = success(
+        query_command(root, "dep::S", &["--section", "declaration"])
+            .env("CARGO_TARGET_DIR", &fresh_target)
+            .output()
+            .unwrap(),
+    );
+    assert!(first.contains("pub struct S;"), "{first}");
+    assert!(
+        fresh_target.join("CACHEDIR.TAG").is_file(),
+        "Cargo should have initialized CACHEDIR.TAG on fresh target dir"
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "--target-dir"])
+            .arg(&fresh_target)
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    success(
+        Command::new("cargo")
+            .args(["clean", "--dry-run", "--target-dir"])
+            .arg(&fresh_target)
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let preexisting_target = root.join("preexisting-target");
+    fs::create_dir(&preexisting_target).unwrap();
+    let sentinel = preexisting_target.join("user-file.txt");
+    fs::write(&sentinel, "preserve me").unwrap();
+    let second = success(
+        query_command(root, "dep::S", &["--section", "declaration"])
+            .env("CARGO_TARGET_DIR", &preexisting_target)
+            .output()
+            .unwrap(),
+    );
+    assert!(second.contains("pub struct S;"), "{second}");
+    assert!(sentinel.is_file());
+    assert!(
+        !preexisting_target.join("CACHEDIR.TAG").exists(),
+        "must never add CACHEDIR.TAG to a pre-existing untagged directory"
+    );
 }

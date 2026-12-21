@@ -818,6 +818,50 @@ pub(crate) fn targeted(target: Option<&str>, configuration: &CargoConfig) -> boo
         })
 }
 
+pub(crate) fn ensure_cargo_target_initialized(
+    manifest: &Path,
+    target_directory: &Path,
+    build_directory: Option<&Path>,
+) -> Result<(), String> {
+    let need_target = !target_directory.exists();
+    let need_build = build_directory.is_some_and(|dir| dir != target_directory && !dir.exists());
+    if !need_target && !need_build {
+        return Ok(());
+    }
+    let probe = tempfile::TempDir::new()
+        .map_err(|error| format!("cannot prepare Cargo target probe: {error}"))?;
+    fs::write(
+        probe.path().join("Cargo.toml"),
+        "[package]\nname = \"excra-target-init\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
+    )
+    .and_then(|()| fs::write(probe.path().join("lib.rs"), ""))
+    .map_err(|error| format!("cannot prepare Cargo target probe: {error}"))?;
+    let mut command = Command::new("cargo");
+    command
+        .current_dir(manifest.parent().expect("manifest has a parent"))
+        .args(["rustc", "--offline", "--lib", "--manifest-path"])
+        .arg(probe.path().join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(target_directory)
+        .env(LOCKFILE_PATH_ENV, probe.path().join("Cargo.lock"));
+    if let Some(build_directory) = build_directory {
+        command.env("CARGO_BUILD_BUILD_DIR", build_directory);
+    } else {
+        command.env("CARGO_BUILD_BUILD_DIR", target_directory);
+    }
+    let output = command
+        .args(["--", "--print", "cfg"])
+        .output()
+        .map_err(|error| format!("cannot initialize Cargo target directory: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot initialize Cargo target directory: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
 fn probe(
     manifest: &Path,
     target_directory: &Path,
@@ -825,9 +869,9 @@ fn probe(
     context: &Context,
     rustc_args: &[&str],
 ) -> Result<String, String> {
+    ensure_cargo_target_initialized(manifest, target_directory, None)?;
     let directory = target_directory.join("excra");
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let probe = tempfile::TempDir::new_in(&directory).map_err(|error| error.to_string())?;
+    let probe = tempfile::TempDir::new().map_err(|error| error.to_string())?;
     fs::write(
         probe.path().join("Cargo.toml"),
         "[package]\nname = \"excra-platform\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
@@ -1212,9 +1256,7 @@ pub(crate) fn binary_features(
             .expect("dependency features are an array")
             .extend(features);
     }
-    let directory = metadata.target_directory.join("excra");
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let temporary = tempfile::TempDir::new_in(directory).map_err(|error| error.to_string())?;
+    let temporary = tempfile::TempDir::new().map_err(|error| error.to_string())?;
     let synthetic_manifest = temporary.path().join("Cargo.toml");
     let synthetic_lockfile = temporary.path().join("Cargo.lock");
     let lockfile = configured_lockfile(manifest, configuration)?.unwrap_or_else(|| {
