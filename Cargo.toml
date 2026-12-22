@@ -1,15 +1,24 @@
 [package]
 name = "excra"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Exact Cargo-resolved Rust dependency APIs for coding agents"
+description = "Exact Cargo-resolved Rust dependency documentation as Markdown for coding agents"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/adamDucken/excra"
 readme = "README.md"
 keywords = ["rustdoc", "cargo", "agents", "dependencies", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 publish = ["crates-io"]
+include = [
+    "/src/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/excra-skill.md",
+]
 
 [[bin]]
 name = "excra"

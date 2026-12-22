@@ -33,7 +33,7 @@ excra 'jiff::Timestamp' --member from_second --member as_second
 excra 'pretty_assertions::StrComparison' --include-dev --member new
 ```
 
-- `--member MEMBERS`: select exact inherent methods or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, appends distinct rustdoc type identities (`## Referenced Types (rustdoc identities)`) from the selected signatures when present (note: rustdoc identities can point into private/internal modules and are not guaranteed import paths), ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections, active dependency/provider features, and bounded declared inactive feature candidates if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
+- `--member MEMBERS`: select exact inherent methods (including on type aliases via rustdoc `type.impl` data) or a trait's own required/provided methods on one owner (comma/space-separated, repeatable). Respects `--signatures-only`, shows each matching inherent `impl` separately, appends distinct rustdoc type identities (`## Referenced Types (rustdoc identities)`) from the selected signatures when present (note: rustdoc identities can point into private/internal modules and are not guaranteed import paths), ignores trait/foreign/blanket/deref impls, and exits nonzero naming the searched sections, active dependency/provider features, and bounded declared inactive feature candidates if any requested member is missing. Cannot be combined with `--section`, `--exclude`, or `--no-blanket`.
 
 Filter stdout along official `rustdoc` HTML section boundaries while keeping full
 Markdown cached on disk:
@@ -49,7 +49,7 @@ excra 'use tokio::sync::Mutex;' --no-blanket
 
 - `--section SECTIONS`: include only the listed official rustdoc sections (always keeps the 1-line item heading). Comma/space-separated, repeatable.
 - `--exclude SECTIONS`: omit the listed sections from stdout (composable with `--section`). Comma/space-separated, repeatable.
-- `--signatures-only`: omit all docblocks (prose descriptions and examples), keeping item declarations, field/variant/method/impl signatures, and module item tables.
+- `--signatures-only`: omit docblocks (prose descriptions and examples) and module item summaries, keeping item declarations, field/variant/method/impl signatures, and module item links.
 - `--no-blanket`: shorthand for `--exclude blanket-implementations`.
 
 Official rustdoc section names (and composite groups):

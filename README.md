@@ -13,9 +13,12 @@ excra 'use syn::{parse_file, File};' --root /path/to/project
 ```
 
 Each report includes the resolved crate version, selected package, dependency
-context, root feature selection, HTML and Markdown paths, and only the requested
-items' converted pages. Signatures, documentation, fields, variants, methods,
-and implementations come directly from rustdoc's HTML.
+context, root feature selection, resolved `dependency features:` (and
+`provider features:` for external re-exports), HTML and Markdown paths, and
+only the requested items' converted pages. Signatures, documentation, fields,
+variants, methods, and implementations come directly from rustdoc's HTML. On
+item or member misses, Excra reports active features and bounded declared
+inactive feature candidates.
 
 ## Install
 
@@ -132,15 +135,19 @@ re-exports within the requested crate, and named external facade re-exports
 Enum variant queries return the containing enum page. Mixed concrete-and-glob
 brace imports resolve their concrete items and report skipped glob arms on
 stderr. Pass `--member MEMBERS` (comma- or space-separated, repeatable) on a single owner
-to retrieve only exact inherent methods or a trait's own required/provided methods
-with their enclosing trait or `impl` header, generics, bounds, deprecation, and
-source links (respects `--signatures-only`, shows each matching inherent `impl`
-separately, and exits nonzero naming searched sections on misses). Pass `--section SECTIONS` or `--exclude SECTIONS` (comma- or space-separated,
+to retrieve only exact inherent methods (including on type aliases via rustdoc
+`type.impl` data) or a trait's own required/provided methods
+with their enclosing trait or `impl` header, generics, bounds, deprecation,
+source links, and distinct rustdoc type identities (`## Referenced Types (rustdoc identities)`)
+from the selected signatures (respects `--signatures-only`, shows each matching
+inherent `impl` separately, and exits nonzero naming searched sections, active
+features, and bounded declared inactive feature candidates on misses). Pass
+`--section SECTIONS` or `--exclude SECTIONS` (comma- or space-separated,
 repeatable) to filter stdout along official rustdoc page boundaries while
 keeping full Markdown cached on disk (`--no-blanket` is shorthand for
 `--exclude blanket-implementations`). Pass `--signatures-only` to omit
-docblocks (prose descriptions and examples) and keep only declarations and
-signatures. Filtered reports include `sections:` and `omitted sections:`
+docblocks and module item summaries, keeping declarations, signatures, and
+item links. Filtered reports include `sections:` and `omitted sections:`
 metadata lines showing which sections exist on the page. Run `excra --help`
 for the full list of official rustdoc section names and composite groups
 (`required`, `provided`, `items`). Same-namespace ambiguous item names are
