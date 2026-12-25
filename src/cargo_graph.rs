@@ -420,8 +420,9 @@ impl SessionCacheKey {
         let mut watched_file_paths = BTreeSet::new();
         let mut watched_existence = Vec::new();
         let mut watched_dirs = Vec::new();
+        let source_replaced = config.has_source_replacement();
         for package in &metadata.packages {
-            if package.source.is_some() {
+            if package.source.is_some() && !source_replaced {
                 continue;
             }
             let manifest_path = package.manifest_path.as_std_path();
@@ -775,11 +776,12 @@ pub(crate) fn reported_host(version: &str) -> Result<&str, String> {
 pub(crate) fn compiler_version_in(
     manifest: &Path,
     target_directory: &Path,
+    target: Option<&str>,
 ) -> Result<String, String> {
     probe(
         manifest,
         target_directory,
-        None,
+        target,
         &Context::default(),
         &["-vV"],
     )
@@ -822,6 +824,7 @@ pub(crate) fn ensure_cargo_target_initialized(
     manifest: &Path,
     target_directory: &Path,
     build_directory: Option<&Path>,
+    target: Option<&str>,
 ) -> Result<(), String> {
     let need_target = !target_directory.exists();
     let need_build = build_directory.is_some_and(|dir| dir != target_directory && !dir.exists());
@@ -832,7 +835,7 @@ pub(crate) fn ensure_cargo_target_initialized(
         .map_err(|error| format!("cannot prepare Cargo target probe: {error}"))?;
     fs::write(
         probe.path().join("Cargo.toml"),
-        "[package]\nname = \"excra-target-init\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
+        "[package]\nname = \"excra-target-init\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
     )
     .and_then(|()| fs::write(probe.path().join("lib.rs"), ""))
     .map_err(|error| format!("cannot prepare Cargo target probe: {error}"))?;
@@ -844,6 +847,9 @@ pub(crate) fn ensure_cargo_target_initialized(
         .arg("--target-dir")
         .arg(target_directory)
         .env(LOCKFILE_PATH_ENV, probe.path().join("Cargo.lock"));
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
     if let Some(build_directory) = build_directory {
         command.env("CARGO_BUILD_BUILD_DIR", build_directory);
     } else {
@@ -869,12 +875,12 @@ fn probe(
     context: &Context,
     rustc_args: &[&str],
 ) -> Result<String, String> {
-    ensure_cargo_target_initialized(manifest, target_directory, None)?;
+    ensure_cargo_target_initialized(manifest, target_directory, None, target)?;
     let directory = target_directory.join("excra");
     let probe = tempfile::TempDir::new().map_err(|error| error.to_string())?;
     fs::write(
         probe.path().join("Cargo.toml"),
-        "[package]\nname = \"excra-platform\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
+        "[package]\nname = \"excra-platform\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n",
     )
     .and_then(|()| fs::write(probe.path().join("lib.rs"), ""))
     .map_err(|error| format!("cannot prepare Cargo platform probe: {error}"))?;

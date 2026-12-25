@@ -4,7 +4,10 @@ use super::source::{
     inlined_external_module, item_identity, omitted_source_glob_namespaces, reexport_targets,
     resolve_source_path, source_bindings, source_glob_bindings, source_struct_namespaces,
 };
-use super::syntax::{SourceContext, contains_glob, documented, module_items};
+use super::syntax::{
+    ModuleDeriveScope, SourceContext, contains_glob, documented, has_possible_macro_use,
+    item_attributes, module_items, safe_item_attributes,
+};
 use super::{
     ExternalCrate, HtmlItem, is_external_url, kind_namespace, local_link, missing_local_page,
     normalize_lexically, page_kind, read_html,
@@ -614,7 +617,7 @@ impl<'a> HtmlLookup<'a> {
                 Some(href) if is_external_url(href) => {
                     let kind = page_kind(Path::new(href.split('#').next().unwrap_or(href)));
                     kind.is_none_or(|kind| {
-                        let kind_ns = if kind == "struct" {
+                        let kind_ns = if matches!(kind, "struct" | "enum") {
                             1 | 2
                         } else {
                             kind_namespace(kind)
@@ -1166,7 +1169,7 @@ impl<'a> HtmlLookup<'a> {
                 if let Some(href) = href {
                     let kind = page_kind(Path::new(href.split('#').next().unwrap_or(href)));
                     if let Some(kind) = kind {
-                        let kind_ns = if kind == "struct" {
+                        let kind_ns = if matches!(kind, "struct" | "enum") {
                             1 | 2
                         } else {
                             kind_namespace(kind)
@@ -1475,14 +1478,18 @@ impl<'a> HtmlLookup<'a> {
         if target_path.is_empty() {
             return Some(requested & 1);
         }
+        if requested == 1 {
+            return Some(1);
+        }
         let (module, module_items) = module_items(self.docs, &self.source_context, relative)?;
         let parent_unit = self.source_context.unit.as_ref()?;
+        let items = module_items.items();
+        let (expanded_uses, explained_macros) =
+            collect_macro_use_items(items, &self.source_context);
         let mut found_mask = 0u8;
         let mut found_any = false;
-        for ast_item in module_items.items() {
-            let syn::Item::Use(use_item) = ast_item else {
-                continue;
-            };
+        let mut conditional_named_match = false;
+        let mut eval_use = |use_item: &syn::ItemUse, force_conditional: bool| -> Option<()> {
             let mut targets = Vec::new();
             reexport_targets(&use_item.tree, &mut Vec::new(), name, &mut targets);
             let non_glob: Vec<_> = targets
@@ -1490,7 +1497,7 @@ impl<'a> HtmlLookup<'a> {
                 .filter(|(kind, _)| *kind != ImportKind::Glob)
                 .collect();
             if non_glob.is_empty() {
-                continue;
+                return Some(());
             }
             if !self.source_context.plain_attributes(&use_item.attrs) {
                 if matches!(use_item.vis, syn::Visibility::Public(_))
@@ -1498,20 +1505,51 @@ impl<'a> HtmlLookup<'a> {
                 {
                     return None;
                 }
-                continue;
+                return Some(());
             }
-            match self.source_context.enabled(&use_item.attrs) {
-                Some(false) => continue,
-                None => {
-                    if documented(&use_item.vis, &use_item.attrs) {
-                        return None;
-                    }
-                    continue;
-                }
-                Some(true) => {}
-            }
+            let enabled = match self.source_context.enabled(&use_item.attrs) {
+                Some(false) => return Some(()),
+                Some(true) if !force_conditional => Some(true),
+                _ => None,
+            };
             if !documented(&use_item.vis, &use_item.attrs) {
-                continue;
+                return Some(());
+            }
+            if enabled.is_none() {
+                if non_glob
+                    .iter()
+                    .any(|(kind, _)| *kind == ImportKind::SelfOnly)
+                {
+                    return None;
+                }
+                for (kind, src_path) in non_glob {
+                    let allowed = kind.namespaces() & requested;
+                    if allowed == 0 {
+                        continue;
+                    }
+                    let mut matched_bits = 0u8;
+                    for ns in [1u8, 2, 4] {
+                        if allowed & ns == 0 {
+                            continue;
+                        }
+                        if self.use_target_matches_external(
+                            relative,
+                            &module,
+                            parent_unit,
+                            target_unit,
+                            target_path,
+                            use_item.leading_colon.is_some(),
+                            &src_path,
+                            ns,
+                        ) {
+                            matched_bits |= ns;
+                        }
+                    }
+                    if matched_bits == requested {
+                        conditional_named_match = true;
+                    }
+                }
+                return Some(());
             }
             for (kind, src_path) in non_glob {
                 let allowed = kind.namespaces() & requested;
@@ -1523,32 +1561,16 @@ impl<'a> HtmlLookup<'a> {
                     if allowed & ns == 0 {
                         continue;
                     }
-                    let resolved = if use_item.leading_colon.is_some()
-                        && !self.source_context.edition_2015
-                        && !matches!(
-                            src_path.first().map(String::as_str),
-                            Some("crate" | "self" | "super")
-                        ) {
-                        self.remap_root_extern_crate(relative, src_path.clone())
-                            .flatten()
-                            .map(SourcePath::External)
-                    } else {
-                        resolve_source_path(
-                            self.docs,
-                            &self.source_context,
-                            &module,
-                            use_item.leading_colon.is_some(),
-                            src_path.clone(),
-                            ns,
-                            &mut HashSet::new(),
-                        )
-                    };
-                    if let Some(SourcePath::External(ext)) = resolved
-                        && let Some((crate_name, tail)) = ext.split_first()
-                        && tail == target_path
-                        && self.lookup_external_unit(parent_unit, crate_name).as_ref()
-                            == Some(target_unit)
-                    {
+                    if self.use_target_matches_external(
+                        relative,
+                        &module,
+                        parent_unit,
+                        target_unit,
+                        target_path,
+                        use_item.leading_colon.is_some(),
+                        &src_path,
+                        ns,
+                    ) {
                         matched_bits |= ns;
                     }
                 }
@@ -1557,22 +1579,79 @@ impl<'a> HtmlLookup<'a> {
                     found_mask |= matched_bits;
                 }
             }
+            Some(())
+        };
+        for ast_item in items {
+            if let syn::Item::Use(use_item) = ast_item {
+                eval_use(use_item, false)?;
+            }
         }
-        if !found_any {
-            return None;
+        for (use_item, is_conditional) in &expanded_uses {
+            eval_use(use_item, *is_conditional)?;
         }
-        if found_mask != requested
-            && !complete_for_name(
-                &self.source_context,
-                &module,
-                module_items.items(),
-                name,
-                requested & !found_mask,
-            )
+        if found_any {
+            if found_mask != requested
+                && !complete_for_name(
+                    &self.source_context,
+                    &module,
+                    items,
+                    name,
+                    requested & !found_mask,
+                )
+            {
+                return None;
+            }
+            return Some(found_mask);
+        }
+        if conditional_named_match
+            && items_safe_for_named_external(items, &self.source_context, &explained_macros)
         {
-            return None;
+            return Some(requested);
         }
-        Some(found_mask)
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn use_target_matches_external(
+        &self,
+        relative: &Path,
+        module: &Path,
+        parent_unit: &UnitKey,
+        target_unit: &UnitKey,
+        target_path: &[String],
+        leading_colon: bool,
+        src_path: &[String],
+        ns: u8,
+    ) -> bool {
+        let resolved = if leading_colon
+            && !self.source_context.edition_2015
+            && !matches!(
+                src_path.first().map(String::as_str),
+                Some("crate" | "self" | "super")
+            ) {
+            self.remap_root_extern_crate(relative, src_path.to_vec())
+                .flatten()
+                .map(SourcePath::External)
+        } else {
+            resolve_source_path(
+                self.docs,
+                &self.source_context,
+                module,
+                leading_colon,
+                src_path.to_vec(),
+                ns,
+                &mut HashSet::new(),
+            )
+        };
+        matches!(
+            resolved,
+            Some(SourcePath::External(ext))
+                if ext.split_first().is_some_and(|(crate_name, tail)| {
+                    tail == target_path
+                        && self.lookup_external_unit(parent_unit, crate_name).as_ref()
+                            == Some(target_unit)
+                })
+        )
     }
 
     fn resolve_external_reexport(
@@ -1624,6 +1703,210 @@ impl<'a> HtmlLookup<'a> {
             ext_ns,
         ))
     }
+}
+
+fn parse_zero_arg_macro_items(
+    mac: &syn::ItemMacro,
+    context: &SourceContext,
+) -> Option<Vec<syn::Item>> {
+    if !mac.mac.path.is_ident("macro_rules")
+        || !context.plain_attributes(&mac.attrs)
+        || context.enabled(&mac.attrs) != Some(true)
+    {
+        return None;
+    }
+    let parse_rules = |input: syn::parse::ParseStream<'_>| -> syn::Result<Option<Vec<syn::Item>>> {
+        let mut parsed = Vec::new();
+        let mut saw_rule = false;
+        while !input.is_empty() {
+            saw_rule = true;
+            let pat_content;
+            if input.peek(syn::token::Paren) {
+                syn::parenthesized!(pat_content in input);
+            } else if input.peek(syn::token::Bracket) {
+                syn::bracketed!(pat_content in input);
+            } else if input.peek(syn::token::Brace) {
+                syn::braced!(pat_content in input);
+            } else {
+                return Ok(None);
+            }
+            if !pat_content.is_empty() {
+                return Ok(None);
+            }
+            let _: syn::Token![=>] = input.parse()?;
+            let body_content;
+            if input.peek(syn::token::Brace) {
+                syn::braced!(body_content in input);
+            } else if input.peek(syn::token::Paren) {
+                syn::parenthesized!(body_content in input);
+            } else if input.peek(syn::token::Bracket) {
+                syn::bracketed!(body_content in input);
+            } else {
+                return Ok(None);
+            }
+            while !body_content.is_empty() {
+                let item: syn::Item = body_content.parse()?;
+                if matches!(item, syn::Item::Macro(ref inner) if inner.ident.is_none()) {
+                    return Ok(None);
+                }
+                parsed.push(item);
+            }
+            if input.peek(syn::Token![;]) {
+                let _: syn::Token![;] = input.parse()?;
+            } else if !input.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(saw_rule.then_some(parsed))
+    };
+    syn::parse::Parser::parse2(parse_rules, mac.mac.tokens.clone())
+        .ok()
+        .flatten()
+}
+
+fn parse_cfg_if_items(mac: &syn::ItemMacro) -> Option<Vec<syn::Item>> {
+    if !mac
+        .mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "cfg_if")
+    {
+        return None;
+    }
+    let parse_branches =
+        |input: syn::parse::ParseStream<'_>| -> syn::Result<Option<Vec<syn::Item>>> {
+            let mut parsed = Vec::new();
+            let mut saw_branch = false;
+            while !input.is_empty() {
+                if saw_branch {
+                    let _: syn::Token![else] = input.parse()?;
+                    if input.peek(syn::Token![if]) {
+                        let _: syn::Token![if] = input.parse()?;
+                        let _ = syn::Attribute::parse_outer(input)?;
+                    }
+                } else {
+                    let _: syn::Token![if] = input.parse()?;
+                    let _ = syn::Attribute::parse_outer(input)?;
+                }
+                saw_branch = true;
+                let body;
+                syn::braced!(body in input);
+                while !body.is_empty() {
+                    let item: syn::Item = body.parse()?;
+                    if matches!(item, syn::Item::Macro(ref inner) if inner.ident.is_none()) {
+                        return Ok(None);
+                    }
+                    parsed.push(item);
+                }
+            }
+            Ok(saw_branch.then_some(parsed))
+        };
+    syn::parse::Parser::parse2(parse_branches, mac.mac.tokens.clone())
+        .ok()
+        .flatten()
+}
+
+fn macro_body_item_is_safe(item: &syn::Item, context: &SourceContext) -> bool {
+    match item {
+        syn::Item::Use(use_item) => {
+            !contains_glob(&use_item.tree) && context.plain_attributes(&use_item.attrs)
+        }
+        _ => item_attributes(item).is_some_and(|attrs| {
+            !has_possible_macro_use(attrs, context)
+                && attrs
+                    .iter()
+                    .all(|attr| context.is_plain_non_derive_attribute(attr))
+        }),
+    }
+}
+
+fn collect_macro_use_items(
+    items: &[syn::Item],
+    context: &SourceContext,
+) -> (Vec<(Rc<syn::ItemUse>, bool)>, HashSet<usize>) {
+    let mut expanded = Vec::new();
+    let mut explained = HashSet::new();
+    let mut local_macros: HashMap<String, (Vec<Rc<syn::ItemUse>>, bool)> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            syn::Item::Macro(mac) => {
+                if let Some(ident) = &mac.ident {
+                    let name = identifier_key(&ident.to_string()).into_owned();
+                    if let Some(body) = parse_zero_arg_macro_items(mac, context) {
+                        let body_safe = body
+                            .iter()
+                            .all(|body_item| macro_body_item_is_safe(body_item, context));
+                        let uses = body
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                syn::Item::Use(use_item) => Some(Rc::new(use_item)),
+                                _ => None,
+                            })
+                            .collect();
+                        local_macros.insert(name, (uses, body_safe));
+                    } else {
+                        local_macros.remove(&name);
+                    }
+                } else if mac.mac.tokens.is_empty()
+                    && let Some((uses, body_safe)) = mac.mac.path.get_ident().and_then(|ident| {
+                        local_macros.get(identifier_key(&ident.to_string()).as_ref())
+                    })
+                    && context.plain_attributes(&mac.attrs)
+                {
+                    let enabled = context.enabled(&mac.attrs);
+                    if enabled != Some(false) {
+                        let conditional = enabled != Some(true);
+                        expanded.extend(uses.iter().map(|u| (Rc::clone(u), conditional)));
+                    }
+                    if *body_safe {
+                        explained.insert(idx);
+                    }
+                } else if context.plain_attributes(&mac.attrs)
+                    && let Some(branch_items) = parse_cfg_if_items(mac)
+                {
+                    let body_safe = branch_items
+                        .iter()
+                        .all(|branch_item| macro_body_item_is_safe(branch_item, context));
+                    if context.enabled(&mac.attrs) != Some(false) {
+                        for branch_item in branch_items {
+                            if let syn::Item::Use(use_item) = branch_item {
+                                expanded.push((Rc::new(use_item), true));
+                            }
+                        }
+                    }
+                    if body_safe {
+                        explained.insert(idx);
+                    }
+                } else {
+                    local_macros.clear();
+                }
+            }
+            syn::Item::Mod(module) if has_possible_macro_use(&module.attrs, context) => {
+                local_macros.clear();
+            }
+            syn::Item::ExternCrate(ec) if has_possible_macro_use(&ec.attrs, context) => {
+                local_macros.clear();
+            }
+            _ => {}
+        }
+    }
+    (expanded, explained)
+}
+
+fn items_safe_for_named_external(
+    items: &[syn::Item],
+    context: &SourceContext,
+    explained_macros: &HashSet<usize>,
+) -> bool {
+    let derive_scope =
+        ModuleDeriveScope::from_items_ignoring_macros(items, context, explained_macros);
+    items.iter().enumerate().all(|(idx, item)| {
+        explained_macros.contains(&idx)
+            || derive_scope.is_impl_only_macro_invocation(item)
+            || item_attributes(item)
+                .is_some_and(|attrs| safe_item_attributes(attrs, &derive_scope, true))
+    })
 }
 
 #[cfg(test)]
@@ -1839,5 +2122,74 @@ mod tests {
                 result
             );
         }
+    }
+
+    #[test]
+    fn macro_use_item_parsers_handle_zero_arg_and_cfg_if_macros() {
+        let context = SourceContext {
+            cfg: Some(vec!["doc".parse().unwrap(), "unix".parse().unwrap()]),
+            ..SourceContext::default()
+        };
+
+        // Zero-arg macros with different delimiters and `cfg_if!` with if / else if / else.
+        let file = syn::parse_file(
+            r#"
+macro_rules! m_paren { () => { pub use ::inner::A; }; }
+macro_rules! m_brack { [] => ( pub use ::inner::B; ); }
+macro_rules! m_brace { {} => [ pub use ::inner::C; ] }
+m_paren!();
+#[cfg(unknown_flag)]
+m_brack!();
+m_brace!();
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        pub use ::inner::D;
+    } else if #[cfg(windows)] {
+        pub use ::inner::E;
+    } else {
+        pub struct Helper;
+    }
+}
+"#,
+        )
+        .unwrap();
+        let (uses, explained) = collect_macro_use_items(&file.items, &context);
+        assert_eq!(uses.len(), 5);
+        assert_eq!(explained.len(), 4);
+        assert!(items_safe_for_named_external(
+            &file.items,
+            &context,
+            &explained
+        ));
+
+        // Macros with arguments, nested macro invocations, globs, or unsafe attributes are NOT explained.
+        let unsafe_file = syn::parse_file(
+            r#"
+macro_rules! with_arg { ($x:ident) => { pub use ::inner::$x; }; }
+macro_rules! with_glob { () => { pub use ::inner::*; }; }
+macro_rules! with_nested { () => { nested!(); }; }
+macro_rules! good { () => { pub use ::inner::A; }; }
+with_glob!();
+#[macro_use]
+mod shadow {}
+good!();
+with_nested!();
+with_arg!(X);
+cfg_if! {
+    if #[cfg(unix)] {
+        nested!();
+    }
+}
+"#,
+        )
+        .unwrap();
+        let (uses, explained) = collect_macro_use_items(&unsafe_file.items, &context);
+        assert_eq!(uses.len(), 1); // only `with_glob!` parsed its body, but it is NOT explained
+        assert!(explained.is_empty());
+        assert!(!items_safe_for_named_external(
+            &unsafe_file.items,
+            &context,
+            &explained
+        ));
     }
 }

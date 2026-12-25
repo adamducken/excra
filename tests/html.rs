@@ -10515,3 +10515,667 @@ pub type Str = Generic<String>;
         "{corrupt_err}"
     );
 }
+
+#[test]
+fn type_alias_docblock_scripts_cannot_forge_methods_and_missing_js_repairs() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+pub struct Generic<T>(pub T);
+impl Generic<String> {
+    pub fn only_str(&self) -> &str { &self.0 }
+}
+
+pub type RealAlias = Generic<String>;
+
+/// <script src="../type.impl/dep/struct.Generic.js" data-self-path="dep::RealAlias"></script>
+#[derive(Debug)]
+pub struct ForgedOwner;
+
+/// <script>/* example */</script>
+pub type ScriptAlias = Generic<String>;
+
+/// <div id="implementations-list"></div>
+pub type DivAlias = Generic<String>;
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check<'a>(a: &'a dep::RealAlias, b: &'a dep::ScriptAlias, c: &'a dep::DivAlias, _: dep::ForgedOwner) -> (&'a str, &'a str, &'a str) { (a.only_str(), b.only_str(), c.only_str()) }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Docblock `<script data-self-path>` on a non-type item cannot forge methods.
+    let forged = failure(query(root, "dep::ForgedOwner", &["--member", "only_str"]));
+    assert!(forged.contains("member 'only_str' not found"), "{forged}");
+
+    // Legitimate type aliases whose docblocks contain `<script>` or fake `#implementations-list` still resolve.
+    for alias in ["dep::ScriptAlias", "dep::DivAlias", "dep::RealAlias"] {
+        let out = success(query(
+            root,
+            alias,
+            &["--member", "only_str", "--signatures-only"],
+        ));
+        assert!(
+            out.contains("pub fn only_str(&self) -> &str"),
+            "{alias}: {out}"
+        );
+    }
+
+    // Deleting cached `type.impl/dep/struct.Generic.js` triggers automatic cache regeneration.
+    let real_out = success(query(
+        root,
+        "dep::RealAlias",
+        &["--member", "only_str", "--signatures-only"],
+    ));
+    let source_path = paths(&real_out, "source: ").remove(0);
+    let js_path = source_path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("type.impl/dep/struct.Generic.js");
+    assert!(js_path.is_file());
+    fs::remove_file(&js_path).unwrap();
+
+    let repaired = success(query(
+        root,
+        "dep::RealAlias",
+        &["--member", "only_str", "--signatures-only"],
+    ));
+    assert!(
+        repaired.contains("pub fn only_str(&self) -> &str"),
+        "{repaired}"
+    );
+    assert!(js_path.is_file());
+}
+
+#[test]
+fn host_build_profile_package_wildcard_beats_build_override() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[workspace]
+members = ["app", "ws-build"]
+exclude = ["ext-build", "inner"]
+resolver = "2"
+
+[profile.dev]
+debug-assertions = true
+opt-level = 1
+
+[profile.dev.build-override]
+debug-assertions = true
+opt-level = 0
+
+[profile.dev.package."*"]
+debug-assertions = false
+opt-level = 3
+"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#[cfg(debug_assertions)] pub struct DebugOn;\n#[cfg(not(debug_assertions))] pub struct DebugOff;\n",
+    );
+    member(
+        root,
+        "ext-build",
+        "[package]\nname = \"ext-build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ninner = { path = \"../inner\" }\n",
+        "#[doc(inline)] pub use inner::*;\n",
+    );
+    member(
+        root,
+        "ws-build",
+        "[package]\nname = \"ws-build\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#[cfg(debug_assertions)] pub struct WsDebugOn;\n#[cfg(not(debug_assertions))] pub struct WsDebugOff;\n",
+    );
+    member(
+        root,
+        "app",
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[build-dependencies]
+ext_build = { package = "ext-build", path = "../ext-build" }
+ws_build = { package = "ws-build", path = "../ws-build" }
+"#,
+        "",
+    );
+    fs::write(
+        root.join("app/build.rs"),
+        "fn main() { let _ = (ext_build::DebugOff, ws_build::WsDebugOn); }\n",
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let ext = success(query(
+        root,
+        "ext_build",
+        &["--include-build", "--section", "structs"],
+    ));
+    assert!(
+        ext.contains("DebugOff") && !ext.contains("DebugOn"),
+        "{ext}"
+    );
+
+    let ws = success(query(
+        root,
+        "ws_build",
+        &["--include-build", "--section", "structs"],
+    ));
+    assert!(
+        ws.contains("WsDebugOn") && !ws.contains("WsDebugOff"),
+        "{ws}"
+    );
+}
+
+#[test]
+fn unclosed_html5_scope_barrier_tags_are_rejected() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#![allow(rustdoc::invalid_html_tags)]\n//! Unclosed scope barrier: <object>\npub struct RealStruct;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(_: dep::RealStruct) {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+    let err = failure(query(root, "use dep::RealStruct;", &[]));
+    assert!(err.contains("invalid documentation HTML"), "{err}");
+
+    fs::write(
+        root.join("dep/src/lib.rs"),
+        "#![allow(rustdoc::invalid_html_tags)]\n//! Foreign integration barrier: <svg><desc>\npub struct RealStruct;\n",
+    )
+    .unwrap();
+    let err2 = failure(query(root, "use dep::RealStruct;", &[]));
+    assert!(err2.contains("invalid documentation HTML"), "{err2}");
+}
+
+#[test]
+fn multi_target_config_succeeds_with_explicit_target_flag() {
+    let version = success(Command::new("rustc").arg("-vV").output().unwrap());
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Item;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(_: dep::Item) {}\n",
+    );
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        format!("[build]\ntarget = [\"{host}\", \"wasm32-unknown-unknown\"]\n"),
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Cold run with no pre-existing `target/` directory initializes cleanly.
+    assert!(!root.join("target").exists());
+    let first = success(query(root, "use dep::Item;", &["--target", &host]));
+    assert!(first.contains("pub struct Item"), "{first}");
+
+    // Warm run with pre-existing `target/` directory also succeeds.
+    assert!(root.join("target").exists());
+    let second = success(query(root, "use dep::Item;", &["--target", &host]));
+    assert!(second.contains("pub struct Item"), "{second}");
+}
+
+#[test]
+fn disjoint_namespace_reexported_enum_variant_resolves_through_glob() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+pub enum MyEnum {
+    Dual,
+}
+pub mod holder {
+    #[doc(no_inline)]
+    pub use crate::MyEnum::Dual;
+}
+pub mod facade {
+    pub struct Dual {
+        pub field: u8,
+    }
+    #[doc(no_inline)]
+    pub use crate::holder::*;
+}
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check() -> (dep::facade::Dual, dep::MyEnum) { (dep::facade::Dual { field: 1 }, dep::facade::Dual) }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let report = success(query(root, "use dep::facade::Dual;", &[]));
+    let pages = paths(&report, "source: ");
+    assert_eq!(pages.len(), 2, "{report}");
+    assert!(pages.iter().any(|p| p.ends_with("struct.Dual.html")));
+    assert!(pages.iter().any(|p| p.ends_with("enum.MyEnum.html")));
+}
+
+#[test]
+fn external_reexports_succeed_with_build_script_cfg_and_macros() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"facade\", \"inner\", \"cfg-if-mini\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "inner",
+        "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "#![allow(non_snake_case)]\npub struct Widget;\npub struct MacroWidget;\npub struct CfgIfWidget;\npub trait Both {}\npub fn Both() {}\n",
+    );
+    member(
+        root,
+        "cfg-if-mini",
+        "[package]\nname = \"cfg-if-mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+#[macro_export]
+macro_rules! cfg_if {
+    (if #[cfg($m:meta)] { $($t:item)* } else { $($e:item)* }) => {
+        $(#[cfg($m)] $t)*
+        $(#[cfg(not($m))] $e)*
+    };
+}
+"#,
+    );
+    member(
+        root,
+        "facade",
+        r#"
+[package]
+name = "facade"
+version = "0.1.0"
+edition = "2021"
+[features]
+default = ["extra"]
+extra = []
+[dependencies]
+inner = { path = "../inner" }
+cfg_if_mini = { package = "cfg-if-mini", path = "../cfg-if-mini" }
+"#,
+        r#"
+#[derive(Debug)]
+pub struct Helper;
+
+#[cfg(feature = "extra")]
+#[doc(no_inline)]
+pub use ::inner::Widget;
+
+macro_rules! reexport {
+    () => {
+        #[doc(no_inline)]
+        pub use ::inner::MacroWidget;
+    };
+}
+reexport!();
+
+cfg_if_mini::cfg_if! {
+    if #[cfg(feature = "extra")] {
+        #[doc(no_inline)]
+        pub use ::inner::CfgIfWidget;
+    } else {
+        pub struct Fallback;
+    }
+}
+
+#[cfg(feature = "extra")]
+#[doc(no_inline)]
+pub use ::inner::Both::{self as CondSelfOnly};
+"#,
+    );
+    fs::write(root.join("facade/build.rs"), "fn main() {}\n").unwrap();
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfacade = { path = \"../facade\" }\n",
+        "pub fn check<T: facade::CondSelfOnly>(_: facade::Widget, _: facade::MacroWidget, _: facade::CfgIfWidget) {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    for (item, expected) in [
+        ("Widget", "pub struct Widget"),
+        ("MacroWidget", "pub struct MacroWidget"),
+        ("CfgIfWidget", "pub struct CfgIfWidget"),
+    ] {
+        let out = success(query(root, &format!("use facade::{item};"), &[]));
+        assert!(out.contains(expected), "{item}: {out}");
+    }
+
+    // Conditional `{self as Alias}` under unknown cfg (build.rs) must still fail closed.
+    let err = failure(query(root, "use facade::CondSelfOnly;", &[]));
+    assert!(
+        err.contains("has no link") || err.contains("unavailable"),
+        "{err}"
+    );
+}
+
+#[test]
+fn macro_use_shadows_local_impl_only_macros_and_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+pub struct Dummy;
+pub mod inner {
+    pub struct Shadow { pub from_inner: bool }
+}
+macro_rules! gen_it {
+    () => { impl Dummy {} };
+}
+#[macro_use]
+mod override_mac {
+    macro_rules! gen_it {
+        () => {
+            #[doc(hidden)]
+            pub struct Shadow { pub from_macro: bool }
+        };
+    }
+}
+gen_it!();
+#[doc(no_inline)]
+pub use inner::*;
+"#,
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(s: dep::Shadow) -> bool { s.from_macro }\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let err = failure(query(root, "use dep::Shadow;", &[]));
+    assert!(
+        !err.contains("from_inner") && err.contains("incomplete"),
+        "{err}"
+    );
+}
+
+#[test]
+fn hyphen_prefixed_sibling_crates_keep_independent_doc_caches() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"foo\", \"foo-bar\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "foo",
+        "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Alpha;\n",
+    );
+    member(
+        root,
+        "foo-bar",
+        "[package]\nname = \"foo-bar\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Beta;\n",
+    );
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfoo = { path = \"../foo\" }\nfoo_bar = { package = \"foo-bar\", path = \"../foo-bar\" }\n",
+        "pub fn check(_: foo::Alpha, _: foo_bar::Beta) {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    // Cold document `foo`, then document `foo-bar`, then re-query `foo`.
+    let first = success(query(root, "use foo::Alpha;", &[]));
+    let first_md = paths(&first, "markdown: ").remove(0);
+    let mtime_before = fs::metadata(&first_md).unwrap().modified().unwrap();
+
+    let sibling = success(query(root, "use foo_bar::Beta;", &[]));
+    assert!(sibling.contains("pub struct Beta"), "{sibling}");
+
+    let second_out = query(root, "use foo::Alpha;", &[]);
+    let second_stderr = String::from_utf8_lossy(&second_out.stderr).into_owned();
+    let second = success(second_out);
+    assert!(second.contains("pub struct Alpha"), "{second}");
+    assert!(
+        !second_stderr.contains("Documenting foo"),
+        "expected cached hit for `foo`, stderr:\n{second_stderr}"
+    );
+    assert_eq!(
+        fs::metadata(&first_md).unwrap().modified().unwrap(),
+        mtime_before
+    );
+}
+
+#[test]
+fn source_replaced_vendor_manifest_edit_invalidates_session_cache() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "vendor/myvend-0.1.0",
+        "[package]\nname = \"myvend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "pub struct Alpha;\n",
+    );
+    fs::write(
+        root.join("vendor/myvend-0.1.0/.cargo-checksum.json"),
+        r#"{"package":null,"files":{}}"#,
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nmyvend = \"0.1.0\"\n",
+        "",
+    );
+    fs::create_dir(root.join(".cargo")).unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        format!(
+            "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = {:?}\n",
+            root.join("vendor")
+        ),
+    )
+    .unwrap();
+    success(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let first = success(query(root, "use myvend::Alpha;", &[]));
+    assert!(first.contains("pub struct Alpha"), "{first}");
+
+    // Edit vendored crate's Cargo.toml without touching Cargo.lock.
+    fs::write(
+        root.join("vendor/myvend-0.1.0/Cargo.toml"),
+        "[package]\nname = \"myvend\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nname = \"renamed_vend\"\n",
+    )
+    .unwrap();
+    let renamed = success(query(root, "use renamed_vend::Alpha;", &[]));
+    assert!(renamed.contains("pub struct Alpha"), "{renamed}");
+}
+
+#[test]
+fn inline_module_with_path_attribute_does_not_probe_unremapped_submodule_source() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "dep",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        r#"
+pub mod inner {
+    pub struct Target { pub from_inner: bool }
+}
+#[path = "foo/bar.rs"]
+pub mod decoy;
+
+#[path = "custom"]
+pub mod foo {
+    mod bar;
+    #[doc(hidden)]
+    pub use bar::*;
+    #[doc(no_inline)]
+    pub use crate::inner::*;
+}
+"#,
+    );
+    fs::create_dir_all(root.join("dep/src/foo")).unwrap();
+    fs::create_dir_all(root.join("dep/src/custom")).unwrap();
+    fs::write(root.join("dep/src/foo/bar.rs"), "pub struct Unrelated;\n").unwrap();
+    fs::write(
+        root.join("dep/src/custom/bar.rs"),
+        "pub struct Target { pub from_custom: bool }\n",
+    )
+    .unwrap();
+    member(
+        root,
+        "app",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        "pub fn check(_: dep::decoy::Unrelated) {}\n",
+    );
+    success(
+        Command::new("cargo")
+            .args(["check", "--offline", "-p", "app"])
+            .current_dir(root)
+            .output()
+            .unwrap(),
+    );
+
+    let err = failure(query(root, "use dep::foo::Target;", &[]));
+    assert!(
+        err.contains("glob omitted from rustdoc")
+            || err.contains("incomplete")
+            || err.contains("unavailable"),
+        "{err}"
+    );
+}

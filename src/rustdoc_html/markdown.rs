@@ -1,5 +1,6 @@
 use super::{
-    ResolvedHtml, atomic_write, attribute, follow_redirect_with_html, local_link, page_kind,
+    ResolvedHtml, atomic_write, follow_redirect_with_html, local_link, missing_local_page,
+    page_kind,
 };
 use crate::imports::identifier_key;
 use crate::sections::{Section, SectionFilter, strip_numeric_id_suffix};
@@ -25,6 +26,7 @@ pub(crate) struct PageMarkdown {
     pub(crate) matched_members: Vec<String>,
     pub(crate) searched_sections: Vec<Section>,
     pub(crate) incomplete_search: Option<String>,
+    pub(crate) missing_cached_asset: Option<PathBuf>,
 }
 
 fn collect_html_files(
@@ -275,6 +277,7 @@ fn ensure_markdown_content(
             matched_members: Vec::new(),
             searched_sections: Vec::new(),
             incomplete_search: None,
+            missing_cached_asset: None,
         });
     }
     let html = match written.html {
@@ -296,6 +299,7 @@ fn ensure_markdown_content(
                     matched_members: Vec::new(),
                     searched_sections: Vec::new(),
                     incomplete_search: None,
+                    missing_cached_asset: None,
                 });
             }
             ResolvedHtml::Canonical(html) => html,
@@ -318,6 +322,7 @@ fn ensure_markdown_content(
             matched_members: filtered.matched_members,
             searched_sections: filtered.searched_sections,
             incomplete_search: filtered.incomplete_search,
+            missing_cached_asset: filtered.missing_cached_asset,
         });
     }
     let filtered = markdown_sections_from_html(page, &html, filter)?;
@@ -330,6 +335,7 @@ fn ensure_markdown_content(
         matched_members: Vec::new(),
         searched_sections: Vec::new(),
         incomplete_search: None,
+        missing_cached_asset: None,
     })
 }
 
@@ -347,6 +353,7 @@ struct MemberMarkdown {
     matched_members: Vec<String>,
     searched_sections: Vec<Section>,
     incomplete_search: Option<String>,
+    missing_cached_asset: Option<PathBuf>,
 }
 
 fn markdown_content_from_html(page: &Path, html: &str) -> Result<String, String> {
@@ -450,8 +457,18 @@ fn markdown_members_from_html_in_docs(
         .split_once("<main>")
         .and_then(|(_, main)| main.rsplit_once("</main>").map(|(content, _)| content))
         .ok_or_else(|| format!("{} has no rustdoc main content", page.display()))?;
-    let (extra_impls, incomplete_search) = load_type_alias_inherent_impls(docs, page, html);
-    let main = inject_type_alias_impls(raw_main, &extra_impls);
+    let (main, incomplete_search, missing_cached_asset) = if page_kind(page) == Some("type") {
+        let layout = scan_main_content_direct_children(raw_main);
+        let (extra_impls, incomplete_search, missing_cached_asset) =
+            load_type_alias_inherent_impls(docs, page, html, &layout.scripts);
+        (
+            inject_type_alias_impls(raw_main, &layout, &extra_impls),
+            incomplete_search,
+            missing_cached_asset,
+        )
+    } else {
+        (Cow::Borrowed(raw_main), None, None)
+    };
     let plan = scan_member_matches(page, &main, members)?;
     if !plan.saw_main_content {
         return Err(format!(
@@ -472,6 +489,7 @@ fn markdown_members_from_html_in_docs(
             matched_members,
             searched_sections: plan.searched_sections,
             incomplete_search,
+            missing_cached_asset,
         });
     }
     let included_sections = plan
@@ -522,12 +540,22 @@ fn markdown_members_from_html_in_docs(
         matched_members,
         searched_sections,
         incomplete_search,
+        missing_cached_asset,
     })
 }
 
 struct TypeImplScript {
     src: Option<String>,
     self_path: String,
+}
+
+#[derive(Default)]
+struct MainContentLayout {
+    scripts: Vec<TypeImplScript>,
+    implementations_list_close: Option<usize>,
+    trait_impls_pos: Option<usize>,
+    first_script_pos: Option<usize>,
+    section_close_pos: Option<usize>,
 }
 
 fn find_tag_end(html: &str, start: usize) -> Option<usize> {
@@ -550,17 +578,70 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn tag_attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let value = if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if let Some(&quote @ (b'"' | b'\'')) = bytes.get(i) {
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &attrs[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                Some(val)
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                Some(&attrs[val_start..i])
+            }
+        } else {
+            None
+        };
+        if key.eq_ignore_ascii_case(name_bytes) {
+            return value;
+        }
+    }
+    None
+}
+
 fn extract_rustdoc_vars(html: &str) -> (Option<String>, String) {
-    let mut rest = html;
+    let head = html
+        .split_once("<head>")
+        .and_then(|(_, rest)| rest.split_once("</head>").map(|(head, _)| head))
+        .unwrap_or(html);
+    let mut rest = head;
     while let Some(pos) = rest.find("<meta ") {
         let after = &rest[pos..];
         let Some(end) = find_tag_end(after, 6) else {
             break;
         };
         let attrs = &after[6..end];
-        if attribute(attrs, "name") == Some("rustdoc-vars") {
-            let current_crate = attribute(attrs, "data-current-crate").map(str::to_string);
-            let root_path = attribute(attrs, "data-root-path")
+        if tag_attribute(attrs, "name") == Some("rustdoc-vars") {
+            let current_crate = tag_attribute(attrs, "data-current-crate").map(str::to_string);
+            let root_path = tag_attribute(attrs, "data-root-path")
                 .unwrap_or_default()
                 .to_string();
             return (current_crate, root_path);
@@ -568,28 +649,6 @@ fn extract_rustdoc_vars(html: &str) -> (Option<String>, String) {
         rest = &after[end + 1..];
     }
     (None, String::new())
-}
-
-fn extract_type_impl_scripts(html: &str) -> Vec<TypeImplScript> {
-    let mut scripts = Vec::new();
-    let mut rest = html;
-    while let Some(pos) = rest.find("<script") {
-        let after = &rest[pos..];
-        let Some(end) = find_tag_end(after, 7) else {
-            break;
-        };
-        let attrs = &after[7..end];
-        if let Some(self_path) = attribute(attrs, "data-self-path")
-            && !self_path.is_empty()
-        {
-            scripts.push(TypeImplScript {
-                src: attribute(attrs, "src").map(str::to_string),
-                self_path: self_path.to_string(),
-            });
-        }
-        rest = &after[end + 1..];
-    }
-    scripts
 }
 
 fn rewrite_relative_hrefs(html: &str, root_path: &str) -> String {
@@ -716,14 +775,15 @@ fn load_type_alias_inherent_impls(
     docs: Option<&Path>,
     page: &Path,
     html: &str,
-) -> (Vec<String>, Option<String>) {
-    let scripts = extract_type_impl_scripts(html);
+    scripts: &[TypeImplScript],
+) -> (Vec<String>, Option<String>, Option<PathBuf>) {
     if scripts.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
     let (meta_crate, root_path) = extract_rustdoc_vars(html);
     let mut snippets = Vec::new();
     let mut issues = Vec::new();
+    let mut missing_cached_asset = None;
     for script in scripts {
         let Some(src) = script.src.as_deref() else {
             issues.push("type-alias script tag missing src attribute".to_string());
@@ -742,6 +802,11 @@ fn load_type_alias_inherent_impls(
         let resolved = match local_link(docs_root, parent, src) {
             Ok(item) => item.page,
             Err(error) => {
+                if missing_cached_asset.is_none()
+                    && let Some(missing) = missing_local_page(docs_root, parent, src)
+                {
+                    missing_cached_asset = Some(missing);
+                }
                 issues.push(error);
                 continue;
             }
@@ -749,6 +814,9 @@ fn load_type_alias_inherent_impls(
         let js = match fs::read_to_string(&resolved) {
             Ok(content) => content,
             Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound && missing_cached_asset.is_none() {
+                    missing_cached_asset = Some(resolved.clone());
+                }
                 issues.push(format!("cannot read {}: {error}", resolved.display()));
                 continue;
             }
@@ -768,12 +836,72 @@ fn load_type_alias_inherent_impls(
             issues.join("; ")
         )
     });
-    (snippets, incomplete)
+    (snippets, incomplete, missing_cached_asset)
+}
+
+fn is_void_html_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_raw_text_html_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "script" | "style" | "textarea" | "title" | "xmp" | "iframe" | "noembed" | "noframes"
+    )
+}
+
+fn find_raw_text_end(html: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag_bytes = tag_name.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes.get(i + 1) == Some(&b'/')
+            && bytes.len() >= i + 2 + tag_bytes.len()
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+            && bytes
+                .get(i + 2 + tag_bytes.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            && let Some(end) = find_tag_end(html, i + 2)
+        {
+            return Some(end + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_tag_name(html: &str, name_start: usize, tag_end: usize) -> &str {
+    let mut end = name_start;
+    let bytes = html.as_bytes();
+    while end < tag_end
+        && !bytes[end].is_ascii_whitespace()
+        && bytes[end] != b'/'
+        && bytes[end] != b'>'
+    {
+        end += 1;
+    }
+    &html[name_start..end]
 }
 
 fn find_matching_close_tag(html: &str, open_tag_end: usize, tag_name: &str) -> Option<usize> {
     let bytes = html.as_bytes();
-    let tag_bytes = tag_name.as_bytes();
     let mut depth = 1usize;
     let mut i = open_tag_end;
     while i < bytes.len() {
@@ -786,22 +914,71 @@ fn find_matching_close_tag(html: &str, open_tag_end: usize, tag_name: &str) -> O
             i += 4 + end + 3;
             continue;
         }
+        if !bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+        {
+            i += 1;
+            continue;
+        }
         let closing = bytes.get(i + 1) == Some(&b'/');
         let name_start = if closing { i + 2 } else { i + 1 };
         let end = find_tag_end(html, name_start)?;
-        if bytes.len() >= name_start + tag_bytes.len()
-            && bytes[name_start..name_start + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
-            && bytes
-                .get(name_start + tag_bytes.len())
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
-        {
+        let current_name = parse_tag_name(html, name_start, end);
+        let self_closing = !closing
+            && (html[name_start..end].trim_end().ends_with('/') || is_void_html_tag(current_name));
+        if current_name.eq_ignore_ascii_case(tag_name) {
             if closing {
                 depth -= 1;
                 if depth == 0 {
                     return Some(i);
                 }
-            } else if !html[name_start..end].trim_end().ends_with('/') {
+            } else if !self_closing {
                 depth += 1;
+            }
+        } else if !closing && !self_closing && is_raw_text_html_tag(current_name) {
+            i = find_raw_text_end(html, end + 1, current_name)?;
+            continue;
+        }
+        i = end + 1;
+    }
+    None
+}
+
+fn find_main_content_open(main: &str) -> Option<usize> {
+    let bytes = main.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if main[i..].starts_with("<!--") {
+            let end = main[i + 4..].find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        if !bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+        {
+            i += 1;
+            continue;
+        }
+        let closing = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let end = find_tag_end(main, name_start)?;
+        if !closing {
+            let tag = parse_tag_name(main, name_start, end);
+            let attrs = &main[name_start + tag.len()..end];
+            if tag.eq_ignore_ascii_case("section")
+                && tag_attribute(attrs, "id") == Some("main-content")
+            {
+                return Some(end + 1);
+            }
+            if is_raw_text_html_tag(tag) {
+                i = find_raw_text_end(main, end + 1, tag)?;
+                continue;
             }
         }
         i = end + 1;
@@ -809,40 +986,116 @@ fn find_matching_close_tag(html: &str, open_tag_end: usize, tag_name: &str) -> O
     None
 }
 
-fn inject_type_alias_impls<'a>(main: &'a str, snippets: &[String]) -> Cow<'a, str> {
+fn scan_main_content_direct_children(main: &str) -> MainContentLayout {
+    let mut layout = MainContentLayout::default();
+    let Some(body_start) = find_main_content_open(main) else {
+        return layout;
+    };
+    let bytes = main.as_bytes();
+    let mut i = body_start;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if main[i..].starts_with("<!--") {
+            let Some(end) = main[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        if !bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
+        {
+            i += 1;
+            continue;
+        }
+        let closing = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if closing { i + 2 } else { i + 1 };
+        let Some(end) = find_tag_end(main, name_start) else {
+            break;
+        };
+        let tag = parse_tag_name(main, name_start, end);
+        if closing {
+            if tag.eq_ignore_ascii_case("section") {
+                layout.section_close_pos = Some(i);
+                break;
+            }
+            i = end + 1;
+            continue;
+        }
+        let attrs = &main[name_start + tag.len()..end];
+        let self_closing = attrs.trim_end().ends_with('/') || is_void_html_tag(tag);
+        if tag.eq_ignore_ascii_case("div")
+            && tag_attribute(attrs, "id") == Some("implementations-list")
+            && !self_closing
+            && layout.implementations_list_close.is_none()
+        {
+            layout.implementations_list_close = find_matching_close_tag(main, end + 1, "div");
+        } else if tag.eq_ignore_ascii_case("h2")
+            && tag_attribute(attrs, "id") == Some("trait-implementations")
+        {
+            layout.trait_impls_pos.get_or_insert(i);
+        } else if tag.eq_ignore_ascii_case("script") {
+            layout.first_script_pos.get_or_insert(i);
+            if let Some(self_path) = tag_attribute(attrs, "data-self-path")
+                && !self_path.is_empty()
+            {
+                layout.scripts.push(TypeImplScript {
+                    src: tag_attribute(attrs, "src").map(str::to_string),
+                    self_path: self_path.to_string(),
+                });
+            }
+        }
+        if self_closing {
+            i = end + 1;
+        } else if is_raw_text_html_tag(tag) {
+            let Some(after) = find_raw_text_end(main, end + 1, tag) else {
+                break;
+            };
+            i = after;
+        } else if let Some(close_pos) = find_matching_close_tag(main, end + 1, tag)
+            && let Some(close_end) = find_tag_end(main, close_pos + 2)
+        {
+            i = close_end + 1;
+        } else {
+            break;
+        }
+    }
+    layout
+}
+
+fn inject_type_alias_impls<'a>(
+    main: &'a str,
+    layout: &MainContentLayout,
+    snippets: &[String],
+) -> Cow<'a, str> {
     if snippets.is_empty() {
         return Cow::Borrowed(main);
     }
     let joined = snippets.concat();
-    if let Some(div_pos) = main.find("<div id=\"implementations-list\"")
-        && let Some(open_end_rel) = find_tag_end(&main[div_pos..], 4)
-        && let Some(close_pos) = find_matching_close_tag(main, div_pos + open_end_rel + 1, "div")
-    {
+    if let Some(close_pos) = layout.implementations_list_close {
         let mut out = String::with_capacity(main.len() + joined.len());
         out.push_str(&main[..close_pos]);
         out.push_str(&joined);
         out.push_str(&main[close_pos..]);
         return Cow::Owned(out);
     }
-    if let Some(sec_pos) = main.find("<section id=\"main-content\"")
-        && let Some(open_end_rel) = find_tag_end(&main[sec_pos..], 8)
+    if let Some(pos) = layout
+        .trait_impls_pos
+        .or(layout.first_script_pos)
+        .or(layout.section_close_pos)
     {
-        let body_start = sec_pos + open_end_rel + 1;
-        let insert_at = main[body_start..]
-            .find("<h2 id=\"trait-implementations\"")
-            .or_else(|| main[body_start..].find("<script"))
-            .map(|rel| body_start + rel)
-            .or_else(|| find_matching_close_tag(main, body_start, "section"));
-        if let Some(pos) = insert_at {
-            let block = format!(
-                "<h2 id=\"implementations\" class=\"section-header\">Implementations<a href=\"#implementations\" class=\"anchor\">§</a></h2><div id=\"implementations-list\">{joined}</div>"
-            );
-            let mut out = String::with_capacity(main.len() + block.len());
-            out.push_str(&main[..pos]);
-            out.push_str(&block);
-            out.push_str(&main[pos..]);
-            return Cow::Owned(out);
-        }
+        let block = format!(
+            "<h2 id=\"implementations\" class=\"section-header\">Implementations<a href=\"#implementations\" class=\"anchor\">§</a></h2><div id=\"implementations-list\">{joined}</div>"
+        );
+        let mut out = String::with_capacity(main.len() + block.len());
+        out.push_str(&main[..pos]);
+        out.push_str(&block);
+        out.push_str(&main[pos..]);
+        return Cow::Owned(out);
     }
     Cow::Borrowed(main)
 }
@@ -3071,5 +3324,105 @@ pub struct Widget { pub count: usize }</code></pre>
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn type_alias_direct_child_scanner_ignores_docblocks_and_non_type_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path();
+        let crate_dir = docs.join("demo");
+        let js_dir = docs.join("type.impl/demo");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::create_dir_all(&js_dir).unwrap();
+
+        let inherent_str = r##"<details class="toggle implementors-toggle" open><summary><section id="impl-Generic%3CString%3E" class="impl"><h3 class="code-header">impl Generic&lt;String&gt;</h3></section></summary><div class="impl-items"><section id="method.only_str" class="method"><h4 class="code-header">pub fn <a href="#method.only_str" class="fn">only_str</a>(&amp;self) -&gt; &amp;str</h4></section></div></details>"##;
+        let js_payload = serde_json::json!([["demo", [[inherent_str, 0, "demo::Str"]]]]);
+        let js_path = js_dir.join("struct.Generic.js");
+        fs::write(
+            &js_path,
+            format!("var type_impls = Object.fromEntries({js_payload});"),
+        )
+        .unwrap();
+
+        // Non-`type` pages never load type.impl scripts even if a docblock embeds one.
+        let struct_page = crate_dir.join("struct.Forged.html");
+        let forged_struct_html = r#"<html><head><meta name="rustdoc-vars" data-root-path="../" data-current-crate="demo"></head><body><main><div class="width-limiter"><section id="main-content" class="content"><div class="main-heading"><h1>Struct <span class="struct">Forged</span></h1></div><details class="toggle top-doc" open><div class="docblock"><script src="../type.impl/demo/struct.Generic.js" data-self-path="demo::Str"></script></div></details><h2 id="trait-implementations" class="section-header">Trait Implementations</h2><div id="trait-implementations-list"></div></section></div></main></body></html>"#;
+        let forged = markdown_members_from_html_in_docs(
+            Some(docs),
+            &struct_page,
+            forged_struct_html,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert!(forged.matched_members.is_empty());
+        assert!(forged.missing_cached_asset.is_none());
+
+        // Type-alias pages skip docblock scripts, raw-text tags, void tags, comments,
+        // bare `<`, and fake `implementations-list` / `trait-implementations` markers,
+        // and only inspect `<head>` for `rustdoc-vars`.
+        let type_page = crate_dir.join("type.Str.html");
+        let tricky_type_html = r#"<html><head><meta name='rustdoc-vars' data-root-path=../ data-current-crate="demo"></head><body><main><div class="width-limiter"><!-- before --><style>body { content: "<section id=\"main-content\">"; }</style><section id="main-content" class="content"><!-- inside --><div class="main-heading"><h1>Type Alias <span class="type">Str</span></h1></div><pre class="rust item-decl"><code>pub type Str = Generic&lt;String&gt;;</code></pre><details class="toggle top-doc" open><div class="docblock"><p>a < b</p><br><!-- doc --><script>var s = "</details>";</script><textarea></details></textarea><div id="implementations-list"></div><h2 id="trait-implementations"></h2><script src="../type.impl/demo/struct.Forged.js" data-self-path="demo::Forged"></script><meta name="rustdoc-vars" data-current-crate="evil"></div></details><script src="../type.impl/demo/struct.Generic.js" data-self-path="demo::Str" async></script></section></div></main></body></html>"#;
+        let found = markdown_members_from_html_in_docs(
+            Some(docs),
+            &type_page,
+            tricky_type_html,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.matched_members, vec!["only_str"]);
+        assert!(found.incomplete_search.is_none());
+        assert!(found.missing_cached_asset.is_none());
+
+        // Direct-child `#implementations-list` receives appended type-alias impls.
+        let with_existing_list = r#"<html><head><meta name="rustdoc-vars" data-root-path="../" data-current-crate="demo"></head><body><main><div class="width-limiter"><section id="main-content" class="content"><div class="main-heading"><h1>Type Alias <span class="type">Str</span></h1></div><h2 id="implementations" class="section-header">Implementations</h2><div id="implementations-list"><div class="existing"></div></div><script src="../type.impl/demo/struct.Generic.js" data-self-path="demo::Str"></script></section></div></main></body></html>"#;
+        let appended = markdown_members_from_html_in_docs(
+            Some(docs),
+            &type_page,
+            with_existing_list,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(appended.matched_members, vec!["only_str"]);
+
+        // Direct-child `#trait-implementations` receives the injected block before it.
+        let with_trait_impls = r#"<html><head><meta name="rustdoc-vars" data-root-path="../" data-current-crate="demo"></head><body><main><div class="width-limiter"><section id="main-content" class="content"><div class="main-heading"><h1>Type Alias <span class="type">Str</span></h1></div><h2 id="trait-implementations" class="section-header">Trait Implementations</h2><div id="trait-implementations-list"></div><script src="../type.impl/demo/struct.Generic.js" data-self-path="demo::Str"></script></section></div></main></body></html>"#;
+        let before_traits = markdown_members_from_html_in_docs(
+            Some(docs),
+            &type_page,
+            with_trait_impls,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(before_traits.matched_members, vec!["only_str"]);
+
+        // Deleting the cached companion `.js` records `missing_cached_asset` for cache repair.
+        fs::remove_file(&js_path).unwrap();
+        let missing = markdown_members_from_html_in_docs(
+            Some(docs),
+            &type_page,
+            tricky_type_html,
+            &["only_str".into()],
+            false,
+        )
+        .unwrap();
+        assert!(missing.matched_members.is_empty());
+        assert!(missing.incomplete_search.is_some());
+        assert_eq!(
+            missing.missing_cached_asset.as_deref(),
+            Some(js_path.as_path())
+        );
+
+        // `tag_attribute` handles boolean, single-quoted, unquoted, and missing attributes.
+        assert_eq!(
+            tag_attribute(" async data-x='1' id=foo ", "id"),
+            Some("foo")
+        );
+        assert_eq!(tag_attribute(" async data-x='1' ", "data-x"), Some("1"));
+        assert_eq!(tag_attribute(" async ", "async"), None);
+        assert_eq!(tag_attribute(" id=\"x\" ", "missing"), None);
     }
 }

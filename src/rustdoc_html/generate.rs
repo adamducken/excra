@@ -41,7 +41,7 @@ struct DocInvocation {
     compiler: crate::compiler::Context,
     rustdoc: OsString,
     all_immutable: bool,
-    transitive_packages: HashSet<String>,
+    transitive_packages: HashMap<String, usize>,
     doc_ready_stamp: PathBuf,
 }
 
@@ -79,11 +79,11 @@ impl DocInvocation {
             let legacy = profile_dir.join(".fingerprint");
             if let Ok(read_dir) = fs::read_dir(&legacy) {
                 for entry in read_dir.filter_map(Result::ok) {
-                    if entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with(&legacy_prefix))
-                    {
+                    if entry.file_name().to_str().is_some_and(|name| {
+                        name.strip_prefix(&legacy_prefix).is_some_and(|hash| {
+                            hash.len() >= 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    }) {
                         collect_doc_fingerprint_dir(
                             &entry.path(),
                             &self.shared_build,
@@ -261,7 +261,7 @@ impl DocInvocation {
             }
             if self.all_immutable {
                 if let Some(record) =
-                    build_doc_ready_record(relative, &stdout, &self.transitive_packages)
+                    build_doc_ready_record(relative, &self.cwd, &stdout, &self.transitive_packages)
                     && let Ok(bytes) = serde_json::to_vec(&record)
                 {
                     let _ = atomic_write(&self.doc_ready_stamp, |file| file.write_all(&bytes));
@@ -528,6 +528,7 @@ pub(crate) fn generate(
         manifest,
         metadata.target_directory.as_std_path(),
         metadata.build_directory.as_deref().map(|p| p.as_std_path()),
+        target,
     )?;
     fs::create_dir_all(&generation)
         .map_err(|error| format!("cannot create {generation}: {error}"))?;
@@ -649,16 +650,29 @@ pub(crate) fn generate(
                 pkg.source.is_some() && !pkg.targets.iter().any(|target| target.is_custom_build())
             })
         });
-    let transitive_packages: HashSet<String> = units
-        .iter()
-        .filter(|unit| !(unit.package == package.id && unit.host == host_context))
-        .map(|unit| unit.package.repr.clone())
-        .collect();
+    let mut transitive_units = HashSet::new();
+    let mut transitive_packages: HashMap<String, usize> = HashMap::new();
+    for unit in &units {
+        if unit.package == package.id && unit.host == host_context {
+            continue;
+        }
+        let unit_id = (
+            unit.package.repr.as_str(),
+            unit.host && targeted,
+            unit.features.as_slice(),
+        );
+        if transitive_units.insert(unit_id) {
+            *transitive_packages
+                .entry(unit.package.repr.clone())
+                .or_default() += 1;
+        }
+    }
+    let cwd = manifest
+        .parent()
+        .expect("manifest has a parent")
+        .to_path_buf();
     let invocation = DocInvocation {
-        cwd: manifest
-            .parent()
-            .expect("manifest has a parent")
-            .to_path_buf(),
+        cwd: cwd.clone(),
         generated_manifest: generated_manifest.clone(),
         generation: generation.clone(),
         shared_build,
@@ -679,6 +693,7 @@ pub(crate) fn generate(
     let cached_docs = if already_verified && all_immutable {
         load_verified_doc_ready(
             &generation,
+            &cwd,
             &doc_ready_stamp,
             &effective_target.name,
             &crate_dir_name,
@@ -852,7 +867,7 @@ fn documentation_manifest(
     }
     let profile_section = dev_profile_section(dev_profile, units, index, host);
     let mut manifest = format!(
-        "[package]\nname = \"excra-doc\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+        "[package]\nname = \"excra-doc\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
          [lib]\npath = \"lib.rs\"\n[workspace]\nresolver = {}\n\
          {profile_section}\
          [dependencies]\n\
@@ -987,10 +1002,10 @@ fn dev_profile_section(
             toml::Value::Table(table) => Some(table),
             _ => None,
         });
-        if wildcard.is_some() || host_context {
-            // Cargo's wildcard applies only to non-workspace members, and in
-            // host contexts `build-override` beats `package."*"` while specific
-            // `package.<spec>` overrides beat `build-override`.
+        if let Some(wildcard) = wildcard {
+            // Cargo's wildcard applies to all non-workspace members (including
+            // build/proc-macro dependencies) and overrides `build-override`,
+            // while specific `package.<spec>` overrides apply on top.
             let mut seen = HashSet::with_capacity(units.len());
             let mut expanded = toml::Table::new();
             for unit in units {
@@ -1000,25 +1015,8 @@ fn dev_profile_section(
                 let Some(package) = index.package(&unit.package) else {
                     continue;
                 };
-                let mut merged = if let Some(wildcard) = &wildcard
-                    && !index.workspace_members.contains(&package.id)
-                {
-                    let mut table = wildcard.clone();
-                    if host_context {
-                        if table.contains_key("opt-level")
-                            && !build_override
-                                .as_ref()
-                                .is_some_and(|ov| ov.contains_key("opt-level"))
-                        {
-                            table.remove("opt-level");
-                        }
-                        if let Some(ov) = &build_override {
-                            for (key, value) in ov {
-                                table.insert(key.clone(), value.clone());
-                            }
-                        }
-                    }
-                    table
+                let mut merged = if !index.workspace_members.contains(&package.id) {
+                    wildcard.clone()
                 } else {
                     toml::Table::new()
                 };
@@ -1279,6 +1277,30 @@ fn unsafe_invalid_html_tag(message: &str) -> bool {
             | "noscript"
             | "template"
             | "table"
+            | "caption"
+            | "colgroup"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "object"
+            | "marquee"
+            | "applet"
+            | "svg"
+            | "math"
+            | "desc"
+            | "foreignobject"
+            | "annotation-xml"
+            | "mi"
+            | "mo"
+            | "mn"
+            | "ms"
+            | "mtext"
+            | "select"
+            | "listing"
+            | "frameset"
             | "form"
             | "article"
             | "header"
@@ -1453,9 +1475,28 @@ fn remove_dir_contents_no_symlinks(path: &Path) {
 }
 
 fn dep_info_path_for_artifact(artifact: &Path) -> Option<PathBuf> {
+    let parent = artifact.parent()?;
     let stem = artifact.file_stem()?.to_str()?;
-    let trimmed = stem.strip_prefix("lib").unwrap_or(stem);
-    Some(artifact.parent()?.join(format!("{trimmed}.d")))
+    let has_lib_prefix = !matches!(
+        artifact.extension().and_then(|ext| ext.to_str()),
+        Some("dll" | "exe")
+    );
+    if has_lib_prefix && let Some(trimmed) = stem.strip_prefix("lib") {
+        let candidate = parent.join(format!("{trimmed}.d"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let direct = parent.join(format!("{stem}.d"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let trimmed = if has_lib_prefix {
+        stem.strip_prefix("lib").unwrap_or(stem)
+    } else {
+        stem
+    };
+    Some(parent.join(format!("{trimmed}.d")))
 }
 
 fn parse_dep_info_file(
@@ -1588,12 +1629,13 @@ fn unescape_dep_info_path(raw: &str) -> String {
 
 fn build_doc_ready_record(
     relative: &str,
+    cwd: &Path,
     cargo_json_stdout: &str,
-    transitive_packages: &HashSet<String>,
+    transitive_packages: &HashMap<String, usize>,
 ) -> Option<DocReadyRecord> {
     let mut env_deps = BTreeMap::new();
     let mut file_deps = BTreeSet::new();
-    let mut verified_packages = HashSet::new();
+    let mut verified_dep_files: HashMap<String, HashSet<PathBuf>> = HashMap::new();
     for line in cargo_json_stdout.lines() {
         let Ok(artifact) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -1604,13 +1646,12 @@ fn build_doc_ready_record(
         let Some(pkg_id) = artifact["package_id"].as_str() else {
             continue;
         };
-        if !transitive_packages.contains(pkg_id) {
+        if !transitive_packages.contains_key(pkg_id) {
             continue;
         }
         let Some(files) = artifact["filenames"].as_array() else {
             continue;
         };
-        let mut parsed_any = false;
         for file in files.iter().filter_map(serde_json::Value::as_str) {
             let Some(dep_info) = dep_info_path_for_artifact(Path::new(file)) else {
                 continue;
@@ -1619,25 +1660,31 @@ fn build_doc_ready_record(
                 if !parse_dep_info_file(&dep_info, &mut env_deps, &mut file_deps) {
                     return None;
                 }
-                parsed_any = true;
+                verified_dep_files
+                    .entry(pkg_id.to_string())
+                    .or_default()
+                    .insert(dep_info);
             }
-        }
-        if parsed_any {
-            verified_packages.insert(pkg_id.to_string());
         }
     }
     // Fail closed if any transitive unit lacked verifiable dep-info or has too many files.
-    if !transitive_packages
-        .iter()
-        .all(|pkg| verified_packages.contains(pkg))
-        || file_deps.len() > MAX_VERIFIED_DEP_FILES
+    if !transitive_packages.iter().all(|(pkg, expected)| {
+        verified_dep_files
+            .get(pkg)
+            .is_some_and(|files| files.len() >= *expected)
+    }) || file_deps.len() > MAX_VERIFIED_DEP_FILES
     {
         return None;
     }
     let mut fingerprinted_files = Vec::with_capacity(file_deps.len());
     for file in file_deps {
-        let fp = cargo_graph::file_fingerprint(&file)?;
-        fingerprinted_files.push((file, Some(fp)));
+        let resolved = if file.is_relative() {
+            cwd.join(&file)
+        } else {
+            file
+        };
+        let fp = cargo_graph::file_fingerprint(&resolved)?;
+        fingerprinted_files.push((resolved, Some(fp)));
     }
     Some((
         relative.to_string(),
@@ -1648,6 +1695,7 @@ fn build_doc_ready_record(
 
 fn load_verified_doc_ready(
     canonical_generation: &Path,
+    cwd: &Path,
     stamp_path: &Path,
     effective_target_name: &str,
     crate_dir_name: &str,
@@ -1668,7 +1716,12 @@ fn load_verified_doc_ready(
         }
     }
     for (path, expected_fp) in &file_deps {
-        if cargo_graph::file_fingerprint(path) != *expected_fp {
+        let resolved = if path.is_relative() {
+            cwd.join(path)
+        } else {
+            path.clone()
+        };
+        if cargo_graph::file_fingerprint(&resolved) != *expected_fp {
             return None;
         }
     }
@@ -1875,8 +1928,10 @@ mod tests {
             ""
         );
 
-        // Host context promotes build-override over base and wildcard while keeping
-        // specific package overrides on top.
+        // Host context promotes build-override onto the base dev profile (for
+        // workspace members), while Cargo's `package."*"` beats `build-override`
+        // for non-workspace dependencies and specific `package.<spec>` overrides
+        // apply on top of `package."*"`.
         let host_profile: toml::Table = "debug-assertions = true\n\
              opt-level = 2\n\
              [build-override]\n\
@@ -1893,10 +1948,16 @@ mod tests {
         let host_dev = host_parsed["profile"]["dev"].as_table().unwrap();
         assert_eq!(host_dev["debug-assertions"].as_bool(), Some(false));
         assert_eq!(host_dev["opt-level"].as_integer(), Some(0));
+        assert!(
+            !host_dev["package"]
+                .as_table()
+                .unwrap()
+                .contains_key(&package_spec(root_pkg))
+        );
         let host_syn = host_dev["package"][&package_spec(syn_pkg)]
             .as_table()
             .unwrap();
-        assert_eq!(host_syn["debug-assertions"].as_bool(), Some(false));
+        assert_eq!(host_syn["debug-assertions"].as_bool(), Some(true));
         assert_eq!(host_syn["opt-level"].as_integer(), Some(3));
 
         // Non-unit package ID and git URL fragment variants.
@@ -2017,5 +2078,163 @@ mod tests {
         assert_eq!(envs.get("UNSET_VAR"), Some(&None));
         assert!(files.contains(Path::new("/tmp/my dir/lib.rs")));
         assert!(files.contains(Path::new("/tmp/inc.rs")));
+    }
+
+    #[test]
+    fn unsafe_invalid_html_tag_rejects_scope_barriers_and_allows_rust_generics() {
+        for tag in [
+            "object",
+            "marquee",
+            "applet",
+            "svg",
+            "math",
+            "desc",
+            "foreignObject",
+            "annotation-xml",
+            "mi",
+            "caption",
+            "td",
+            "th",
+            "select",
+            "listing",
+            "frameset",
+        ] {
+            assert!(
+                unsafe_invalid_html_tag(&format!("unclosed HTML tag `{tag}`")),
+                "{tag}"
+            );
+        }
+        assert!(!unsafe_invalid_html_tag("unclosed HTML tag `T`"));
+        assert!(!unsafe_invalid_html_tag("unclosed HTML tag `u8`"));
+    }
+
+    #[test]
+    fn doc_fingerprint_snapshot_ignores_hyphen_prefixed_sibling_crates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        let foo_fp = shared.join("debug/.fingerprint/foo-0123456789abcdef");
+        let sibling_fp = shared.join("debug/.fingerprint/foo-bar-fedcba9876543210");
+        fs::create_dir_all(&foo_fp).unwrap();
+        fs::write(foo_fp.join("doc-lib-foo"), b"v1").unwrap();
+
+        let invocation = DocInvocation {
+            cwd: dir.path().to_path_buf(),
+            generated_manifest: dir.path().join("Cargo.toml"),
+            generation: dir.path().join("gen"),
+            shared_build: shared.clone(),
+            shared_build_active: false,
+            target: None,
+            package_name: "foo".to_string(),
+            package_spec: "foo@0.1.0".to_string(),
+            package_id_repr: "path+file:///tmp/foo#0.1.0".to_string(),
+            package_version: "0.1.0".to_string(),
+            crate_dir_name: "foo".to_string(),
+            effective_target_name: "foo".to_string(),
+            compiler: crate::compiler::Context::default(),
+            rustdoc: OsString::from("rustdoc"),
+            all_immutable: false,
+            transitive_packages: HashMap::new(),
+            doc_ready_stamp: dir.path().join(".doc-ready"),
+        };
+
+        let before = invocation.doc_fingerprint_snapshot();
+        assert_eq!(before.1, 1);
+
+        fs::create_dir_all(&sibling_fp).unwrap();
+        fs::write(sibling_fp.join("doc-lib-foo_bar"), b"sibling").unwrap();
+        let after_sibling = invocation.doc_fingerprint_snapshot();
+        assert_eq!(before, after_sibling);
+
+        fs::write(foo_fp.join("doc-lib-foo"), b"v2-changed").unwrap();
+        let after_self_change = invocation.doc_fingerprint_snapshot();
+        assert_ne!(before, after_self_change);
+    }
+
+    #[test]
+    fn doc_ready_tracks_distinct_units_dll_stems_and_relative_dep_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = dir.path().join("workspace");
+        let deps = dir.path().join("deps");
+        let generation = dir.path().join("gen");
+        fs::create_dir_all(cwd.join("src")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+        fs::create_dir_all(generation.join("build/doc/demo")).unwrap();
+        fs::write(
+            generation.join("build/doc/demo/index.html"),
+            "<html></html>",
+        )
+        .unwrap();
+
+        // `.dll` stems keep a leading `lib` in crate names like `libfoo`, while
+        // `.rmeta`/`.rlib` strip Cargo's `lib` prefix first.
+        let dll_dep = deps.join("libfoo-aaaa1111.d");
+        let rmeta_dep = deps.join("libfoo-bbbb2222.d");
+        fs::write(&dll_dep, "out: src/host.rs\n").unwrap();
+        fs::write(&rmeta_dep, "out: src/target.rs\n").unwrap();
+        fs::write(cwd.join("src/host.rs"), "pub fn host() {}\n").unwrap();
+        fs::write(cwd.join("src/target.rs"), "pub fn target() {}\n").unwrap();
+
+        assert_eq!(
+            dep_info_path_for_artifact(&deps.join("libfoo-aaaa1111.dll")),
+            Some(dll_dep.clone())
+        );
+        assert_eq!(
+            dep_info_path_for_artifact(&deps.join("liblibfoo-bbbb2222.rmeta")),
+            Some(rmeta_dep.clone())
+        );
+        assert_eq!(
+            dep_info_path_for_artifact(&deps.join("libmissing-cccc3333.dll")),
+            Some(deps.join("libmissing-cccc3333.d"))
+        );
+        assert_eq!(
+            dep_info_path_for_artifact(&deps.join("libmissing-dddd4444.rlib")),
+            Some(deps.join("missing-dddd4444.d"))
+        );
+
+        let pkg_id = "path+file:///tmp/libfoo#0.1.0".to_string();
+        let expected = HashMap::from([(pkg_id.clone(), 2usize)]);
+
+        // Only 1 unit reported when 2 are expected must fail closed.
+        let one_unit_json = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": pkg_id,
+            "filenames": [deps.join("libfoo-aaaa1111.dll")]
+        })
+        .to_string();
+        assert!(build_doc_ready_record("build/doc", &cwd, &one_unit_json, &expected).is_none());
+
+        // Both units reported with relative `.d` paths resolve against `cwd` and verify.
+        let two_units_json = format!(
+            "{one_unit_json}\n{}",
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "package_id": pkg_id,
+                "filenames": [deps.join("liblibfoo-bbbb2222.rmeta")]
+            })
+        );
+        let record = build_doc_ready_record("build/doc", &cwd, &two_units_json, &expected).unwrap();
+        let stamp = generation.join(".doc-ready");
+        fs::write(&stamp, serde_json::to_vec(&record).unwrap()).unwrap();
+        let canonical_gen = generation.canonicalize().unwrap();
+        assert!(load_verified_doc_ready(&canonical_gen, &cwd, &stamp, "demo", "demo").is_some());
+
+        // Editing one of the relative `.d` inputs invalidates `.doc-ready`.
+        fs::write(cwd.join("src/host.rs"), "pub fn host_changed() {}\n").unwrap();
+        assert!(load_verified_doc_ready(&canonical_gen, &cwd, &stamp, "demo", "demo").is_none());
+
+        // Synthetic documentation manifest stays compatible with pre-1.85 toolchains.
+        let metadata = MetadataCommand::new().exec().unwrap();
+        let index = MetadataIndex::new(&metadata);
+        let root_pkg = metadata.root_package().unwrap();
+        let unit = Unit {
+            package: root_pkg.id.clone(),
+            host: false,
+            features: Vec::new(),
+            dependencies: Vec::new(),
+        };
+        let rendered =
+            documentation_manifest(&index, "2", None, &[&unit], root_pkg, false).unwrap();
+        assert!(rendered.contains("edition = \"2021\""), "{rendered}");
+        assert!(!rendered.contains("edition = \"2024\""), "{rendered}");
     }
 }

@@ -746,8 +746,51 @@ fn inline_mod_cannot_export_macros(
     })
 }
 
+fn meta_has_possible_macro_use(meta: &syn::Meta, context: &SourceContext) -> bool {
+    if meta.path().is_ident("macro_use") {
+        return true;
+    }
+    if meta.path().is_ident("cfg_attr") {
+        return match meta {
+            syn::Meta::List(list) => match parse_cfg_attr_list(list, Some(context)) {
+                Some((pred, nested)) => {
+                    pred != Some(false)
+                        && nested
+                            .iter()
+                            .any(|item| meta_has_possible_macro_use(item, context))
+                }
+                None => true,
+            },
+            _ => true,
+        };
+    }
+    false
+}
+
+pub(super) fn has_possible_macro_use(attrs: &[syn::Attribute], context: &SourceContext) -> bool {
+    attrs
+        .iter()
+        .any(|attr| meta_has_possible_macro_use(&attr.meta, context))
+}
+
 impl<'a> ModuleDeriveScope<'a> {
     pub(super) fn from_items(items: &'a [syn::Item], context: &'a SourceContext) -> Self {
+        Self::from_items_with_ignored(items, context, None)
+    }
+
+    pub(super) fn from_items_ignoring_macros(
+        items: &'a [syn::Item],
+        context: &'a SourceContext,
+        ignored_macros: &HashSet<usize>,
+    ) -> Self {
+        Self::from_items_with_ignored(items, context, Some(ignored_macros))
+    }
+
+    fn from_items_with_ignored(
+        items: &'a [syn::Item],
+        context: &'a SourceContext,
+        ignored_macros: Option<&HashSet<usize>>,
+    ) -> Self {
         let mut scope = Self {
             context,
             serde_crates: &context.serde_crates,
@@ -789,9 +832,25 @@ impl<'a> ModuleDeriveScope<'a> {
                         && context.enabled(&mac.attrs) == Some(true)
                     {
                         scope.impl_only_macro_indices.insert(idx);
-                    } else {
+                    } else if !ignored_macros.is_some_and(|ignored| ignored.contains(&idx)) {
+                        local_impl_only_macros.clear();
                         scope.has_glob_or_macro = true;
                     }
+                }
+                syn::Item::Mod(module) => {
+                    if has_possible_macro_use(&module.attrs, context) {
+                        local_impl_only_macros.clear();
+                        scope.has_glob_or_macro = true;
+                    }
+                    scope.shadow_name(identifier_key(&module.ident.to_string()).into_owned());
+                }
+                syn::Item::ExternCrate(ec) => {
+                    if has_possible_macro_use(&ec.attrs, context) {
+                        local_impl_only_macros.clear();
+                        scope.has_glob_or_macro = true;
+                    }
+                    let bound = ec.rename.as_ref().map_or(&ec.ident, |(_, ident)| ident);
+                    scope.shadow_name(identifier_key(&bound.to_string()).into_owned());
                 }
                 _ => {
                     if let Some((ident, _, _)) = declaration_binding(item) {
@@ -1239,8 +1298,11 @@ pub(super) fn module_items_with_visited(
         }
         directory.push(name);
         if module.content.is_some() {
+            let has_path_attr = module.attrs.iter().any(|attr| attr.path().is_ident("path"));
             current.inline_path.push(mod_pos);
-            if let Some(dir) = &mut source_html_dir {
+            if has_path_attr {
+                source_html_dir = None;
+            } else if let Some(dir) = &mut source_html_dir {
                 dir.push(name);
             }
         } else if let Some(source_directory) = &source_directory {
@@ -1602,5 +1664,58 @@ mod tests {
             let table = config.parse::<toml::Table>().unwrap();
             assert!(config_flags_change_cfg(&toml::Value::Table(table)));
         }
+    }
+
+    #[test]
+    fn macro_use_and_opaque_macros_invalidate_impl_only_macros_and_builtin_derives() {
+        let context = SourceContext {
+            cfg: Some(vec!["doc".parse().unwrap(), "unix".parse().unwrap()]),
+            ..SourceContext::default()
+        };
+
+        // `has_possible_macro_use` handles direct, cfg_attr, disabled, unknown, and malformed forms.
+        for (src, expected) in [
+            ("#[macro_use] mod m {}", true),
+            ("#[cfg_attr(unix, macro_use)] mod m {}", true),
+            ("#[cfg_attr(any(), macro_use)] mod m {}", false),
+            ("#[cfg_attr(unknown_flag, macro_use)] mod m {}", true),
+            ("#[cfg_attr(1 + 2)] mod m {}", true),
+            ("#[cfg_attr = \"bad\"] mod m {}", true),
+            ("#[allow(dead_code)] mod m {}", false),
+        ] {
+            let file = syn::parse_file(src).unwrap();
+            assert_eq!(
+                has_possible_macro_use(item_attributes(&file.items[0]).unwrap(), &context),
+                expected,
+                "{src}"
+            );
+        }
+
+        let debug_path: syn::Path = syn::parse_str("Debug").unwrap();
+
+        // `#[macro_use] mod`, `#[macro_use] extern crate`, and opaque macros all
+        // clear prior local impl-only macros and prevent trusting unqualified `Debug`.
+        for blocker in [
+            "#[macro_use] mod m { macro_rules! g { () => {}; } }",
+            "#[macro_use] extern crate other;",
+            "opaque!();",
+        ] {
+            let src = format!(
+                "pub struct A;\nmacro_rules! g {{ () => {{ impl A {{}} }}; }}\n{blocker}\ng!();\n"
+            );
+            let file = syn::parse_file(&src).unwrap();
+            let scope = ModuleDeriveScope::from_items(&file.items, &context);
+            assert!(
+                !scope.is_impl_only_macro_invocation(file.items.last().unwrap()),
+                "{blocker}"
+            );
+            assert!(!scope.is_safe_derive_path(&debug_path), "{blocker}");
+        }
+
+        // Ignoring an explained macro index keeps unqualified built-in derives safe.
+        let file = syn::parse_file("cfg_if! { if #[cfg(unix)] { pub use a::B; } }").unwrap();
+        let ignored = HashSet::from([0usize]);
+        let scope = ModuleDeriveScope::from_items_ignoring_macros(&file.items, &context, &ignored);
+        assert!(scope.is_safe_derive_path(&debug_path));
     }
 }

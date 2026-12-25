@@ -163,7 +163,11 @@ fn run() -> Result<(), String> {
                     args.target.as_deref(),
                     &default_context,
                 )?;
-                let rustc_version = cargo_graph::compiler_version_in(&manifest, &target_directory)?;
+                let rustc_version = cargo_graph::compiler_version_in(
+                    &manifest,
+                    &target_directory,
+                    args.target.as_deref(),
+                )?;
                 let host_probe = if targeted {
                     Some(cargo_graph::raw_host_platform_in(
                         &manifest,
@@ -892,7 +896,19 @@ fn run() -> Result<(), String> {
                 if args.all_markdown {
                     docs.convert_all(&crate_name)?;
                 }
-                let markdown_contents = docs.ensure_markdown_pages(&pages, &args.section_filter)?;
+                let mut markdown_contents =
+                    docs.ensure_markdown_pages(&pages, &args.section_filter)?;
+                if !repaired
+                    && markdown_contents
+                        .values()
+                        .any(|page_md| page_md.missing_cached_asset.is_some())
+                {
+                    docs.regenerate(&crate_name)?;
+                    if args.all_markdown {
+                        docs.convert_all(&crate_name)?;
+                    }
+                    markdown_contents = docs.ensure_markdown_pages(&pages, &args.section_filter)?;
+                }
                 for (query_index, found) in resolved_local {
                     for matched in found {
                         let page_md = &markdown_contents[&matched.item.page];
